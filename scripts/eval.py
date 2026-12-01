@@ -29,6 +29,10 @@ def main():
     parser.add_argument("-o", "--teleop", action="store_true", default=False)
     
     parser.add_argument("-e", "--export", action="store_true", default=False)
+    parser.add_argument("--export-only", action="store_true",
+                        help="Export without playback; implies --play --export --headless and defaults to one environment.")
+    parser.add_argument("--headless", action="store_true",
+                        help="Run without a GUI window (including with --play).")
     parser.add_argument("-v", "--video", action="store_true", default=False)
     parser.add_argument("--show-force", action="store_true", default=False,
                         help="Overlay the external force applied to the robot on the recorded video "
@@ -72,6 +76,12 @@ def main():
     parser.add_argument("-s", "--success", action="store_true", default=False)  # test success rate
     add_interaction_arguments(parser)
     args = parser.parse_args()
+    if args.export_only:
+        if args.video or args.success or args.settle_force_mode is not None or args.experiment is not None:
+            parser.error("--export-only cannot be combined with video, success, or interaction evaluation")
+        args.play = True
+        args.export = True
+        args.headless = True
     if args.settle_force_bodies is not None and args.settle_force_mode is None:
         parser.error("--settle-force-bodies requires --settle-force-mode")
     if args.settle_force_mode != "stable" and (
@@ -151,6 +161,13 @@ def main():
 
     cfg["checkpoint_path"] = os.path.join(root, checkpoint_name)
     cfg["vecnorm"] = "eval"
+    if args.headless:
+        cfg.headless = True
+        cfg.app.headless = True
+        if not args.video:
+            cfg.eval_render = False
+            cfg.app.enable_cameras = False
+            cfg.task.enable_camera_rendering = False
 
     if args.teleop:
         cfg["task"]["command"]["teleop"] = True
@@ -242,9 +259,10 @@ def main():
 
     if args.play:
         if not args.success:
-            cfg["app"]["headless"] = False
-            cfg["task"]["num_envs"] = 16
+            cfg["app"]["headless"] = args.headless
+            cfg["task"]["num_envs"] = args.num_envs if args.num_envs is not None else (1 if args.export_only else 16)
         cfg["export_policy"] = args.export
+        cfg["export_only"] = args.export_only
         cfg["perf_test"] = False
         play(cfg)
     else:

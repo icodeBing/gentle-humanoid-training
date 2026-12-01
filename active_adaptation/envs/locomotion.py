@@ -92,17 +92,18 @@ class SimpleEnv(_Env):
             active_adaptation.print("create sim and scene done")
             # set camera view for "/OmniverseKit_Persp" camera
             self.sim.set_camera_view(eye=self.cfg.viewer.eye, target=self.cfg.viewer.lookat)
-            try:
-                import omni.replicator.core as rep
-                # create render product
-                self._render_product = rep.create.render_product(
-                    "/OmniverseKit_Persp", tuple(self.cfg.viewer.resolution)
-                )
-                # create rgb annotator -- used to read data from the render product
-                self._rgb_annotator = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
-                self._rgb_annotator.attach([self._render_product])
-            except ModuleNotFoundError as e:
-                print("Set enable_cameras=true to use cameras.")
+            if self.cfg.get("enable_camera_rendering", True):
+                try:
+                    import omni.replicator.core as rep
+                    # create render product
+                    self._render_product = rep.create.render_product(
+                        "/OmniverseKit_Persp", tuple(self.cfg.viewer.resolution)
+                    )
+                    # create rgb annotator -- used to read data from the render product
+                    self._rgb_annotator = rep.AnnotatorRegistry.get_annotator("rgb", device="cpu")
+                    self._rgb_annotator.attach([self._render_product])
+                except ModuleNotFoundError as e:
+                    print("Set enable_cameras=true to use cameras.")
             
             try:
                 from active_adaptation.utils.debug import DebugDraw

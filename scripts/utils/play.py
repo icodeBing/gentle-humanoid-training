@@ -20,7 +20,7 @@ def play(cfg):
     OmegaConf.resolve(cfg)
     OmegaConf.set_struct(cfg, False)
     
-    app_launcher = AppLauncher(cfg.app)
+    app_launcher = AppLauncher(OmegaConf.to_container(cfg.app))
     simulation_app = app_launcher.app
 
     env, policy, vecnorm, _ = make_env_policy(cfg)
@@ -59,6 +59,14 @@ def play(cfg):
         # meta["damping"] = dict(cfg.task.robot.damping)
         # meta["effort_limit"] = dict(cfg.task.robot.effort_limit)
         export_onnx(_policy, fake_input, path.replace(".pt", ".onnx"), meta)
+
+        if cfg.get("export_only", False):
+            print(f"[Export] Completed: {os.path.dirname(os.path.abspath(path))}")
+            try:
+                env.close()
+            finally:
+                simulation_app.close()
+            return
 
     stats_keys = [
         k for k in env.reward_spec.keys(True, True) 
