@@ -1,0 +1,94 @@
+"""Train G1 SETTLE without Isaac: teacher, adaptation, and student fine tuning."""
+
+import argparse
+import json
+from datetime import datetime
+from pathlib import Path
+from importlib.metadata import version
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phase", choices=("train", "adapt", "finetune"), default="train")
+    parser.add_argument("--num-envs", type=int, default=1024)
+    parser.add_argument("--iterations", type=int, default=30_000)
+    parser.add_argument("--steps-per-env", type=int, default=32)
+    parser.add_argument("--minibatches", type=int, default=8)
+    parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--resume", action="store_true", help="Continue the same phase, including optimizers/curriculum")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--log-dir", type=Path)
+    parser.add_argument("--save-interval", type=int, default=150)
+    parser.add_argument("--no-randomization", action="store_true",
+                        help="Disable model parameters/motor offset randomization; sensor noise and action delay remain")
+    args = parser.parse_args()
+    if args.phase != "train" and args.checkpoint is None:
+        parser.error("--phase adapt/finetune requires --checkpoint from the preceding mjlab phase")
+    if args.resume and args.checkpoint is None:
+        parser.error("--resume requires --checkpoint")
+    if args.checkpoint is not None and not args.checkpoint.is_file():
+        parser.error(f"Checkpoint does not exist: {args.checkpoint}")
+    if min(args.num_envs, args.iterations, args.steps_per_env, args.minibatches, args.save_interval) <= 0:
+        parser.error("Environment, iteration, rollout, minibatch and save counts must be positive")
+    if args.num_envs * args.steps_per_env < args.minibatches:
+        parser.error("The rollout must contain at least one sample per minibatch")
+    return args
+
+
+def main():
+    args = parse_args()
+    import torch
+    from mjlab.envs import ManagerBasedRlEnv
+    from mjlab.rl import RslRlVecEnvWrapper
+    from gentle_mjlab.env_cfg import make_env_cfg
+    from gentle_mjlab.learning import SettleRunner, runner_config
+    from gentle_mjlab.task import SOURCE_CONFIG
+
+    torch.set_num_threads(4)
+    cfg = make_env_cfg(args.num_envs, args.seed, args.phase != "train",
+                       args.iterations * args.steps_per_env, not args.no_randomization)
+    log_dir = args.log_dir or Path("outputs/mjlab") / f"{datetime.now():%Y-%m-%d_%H-%M-%S}-{args.phase}"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
+    (log_dir / "task.yaml").write_text(SOURCE_CONFIG.read_text())
+    (log_dir / "versions.json").write_text(json.dumps({name: version(name) for name in
+        ("mjlab", "mujoco", "mujoco-warp", "warp-lang", "rsl-rl-lib", "torch")}, indent=2))
+    env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device))
+    try:
+        agent = runner_config(args.phase, args.iterations, args.steps_per_env, args.minibatches)
+        agent["save_interval"], agent["seed"] = args.save_interval, args.seed
+        runner = SettleRunner(env, agent, str(log_dir), args.device)
+        if args.checkpoint:
+            checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
+            if checkpoint.get("settle_schema") != 1:
+                raise ValueError("Expected a SETTLE mjlab checkpoint (Isaac checkpoints are incompatible)")
+            if checkpoint["joint_names"] != list(env.unwrapped.scene["robot"].joint_names):
+                raise ValueError("Checkpoint joint order differs from this model")
+            previous = checkpoint["settle_phase"]
+            expected = args.phase if args.resume else {"adapt": "train", "finetune": "adapt"}.get(args.phase)
+            if previous != expected:
+                raise ValueError(f"Expected a {expected!r} checkpoint, received {previous!r}")
+            if args.resume:
+                runner.load(str(args.checkpoint), map_location=args.device)
+                term = env.unwrapped.command_manager.get_term("settle")
+                term.cfg.curriculum_steps = checkpoint["curriculum_steps"]
+                term.task.step_schedule(env.unwrapped.common_step_counter / max(term.cfg.curriculum_steps, 1))
+            else:
+                runner.alg.load(checkpoint, {"actor": True, "critic": True}, strict=True)
+        runner.learn(args.iterations, init_at_random_ep_len=False)
+        final = log_dir / "checkpoint_final.pt"
+        runner.save(str(final))
+        if args.phase != "train":
+            student = runner.alg.get_policy().as_jit().eval().cpu()
+            torch.jit.script(student).save(str(log_dir / "student_policy.pt"))
+        print(f"SETTLE checkpoint: {final.resolve()}")
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -7,6 +7,8 @@
 
 This repository contains the official implementation of GentleHumanoid. For additional details, please refer to the [Project](https://gentle-humanoid.axell.top) page.
 
+The MuJoCo-Warp/mjlab SETTLE port and its Isaac-to-mjlab migration checklist are documented in [MJLAB_MIGRATION.md](MJLAB_MIGRATION.md).
+
 Main features:
 
 *  A **universal** whole-body motion tracking policy,  training and evaluation pipeline.

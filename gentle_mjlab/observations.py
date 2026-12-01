@@ -1,0 +1,84 @@
+"""Sparse histories matching the source's policy/privileged split."""
+
+import torch
+
+from .compat import quat_apply_inverse
+
+
+class Proprioception:
+    def __init__(self, env):
+        self.env = env
+        n, j = env.num_envs, env.scene["robot"].num_joints
+        self.history = {k: torch.zeros(n, 9, d, device=env.device)
+                        for k, d in (("lin", 3), ("ang", 3), ("gravity", 3), ("joint", j))}
+        self.noisy = {k: torch.zeros_like(v) for k, v in self.history.items()}
+        self.ema_velocity = torch.zeros(n, 3, device=env.device)
+        self.noise_enabled = True
+
+    def update(self, env_ids=None, reset_ids=None):
+        d = self.env.scene["robot"].data
+        ids = slice(None) if env_ids is None else env_ids
+        action = self.env.action_manager.get_term("joint_pos")
+        joint = (action.last_substep_position + d.joint_pos) * .5
+        if reset_ids is not None and len(reset_ids):
+            joint[reset_ids] = d.joint_pos[reset_ids]
+        values = {"lin": d.root_link_lin_vel_b, "ang": d.root_link_ang_vel_b,
+                  "gravity": d.projected_gravity_b,
+                  "joint": joint}
+        stds = {"lin": .02, "ang": .05, "gravity": .01, "joint": .005}
+        for key, value in values.items():
+            noisy = value + torch.randn_like(value).clamp(-3., 3.) * stds[key] if self.noise_enabled else value
+            if key == "gravity":
+                noisy = torch.nn.functional.normalize(noisy, dim=-1)
+            for buf, frame in ((self.history[key], value), (self.noisy[key], noisy)):
+                buf[ids] = buf[ids].roll(1, dims=1)
+                buf[ids, 0] = frame[ids]
+                if reset_ids is not None and len(reset_ids):
+                    buf[reset_ids] = frame[reset_ids, None, :]
+        if reset_ids is not None:
+            self.ema_velocity[reset_ids] = 0
+
+
+def get_task(env):
+    return env.command_manager.get_term("settle").task
+
+
+def proprioception(env, privileged=False):
+    term = env.command_manager.get_term("settle")
+    c, p = term.task, term.proprio
+    n = env.num_envs
+    h = p.history if privileged else p.noisy
+    ema = quat_apply_inverse(c.asset.data.root_quat_w, p.ema_velocity)
+    action = env.action_manager.get_term("joint_pos")
+    # Source joint histories are absolute angles minus the randomized motor
+    # offset; the nominal pose is already a separate policy observation.
+    bias = torch.zeros_like(env.scene["robot"].data.joint_pos)
+    bias[:, action.target_ids] = action.offset - action.base_offset
+
+    def select(key, steps):
+        value = h[key][:, steps]
+        if key == "joint":
+            value = value - bias[:, None, :]
+        return value.reshape(n, -1)
+    if not privileged:
+        return torch.cat([
+            c.command(), c.heading_command(), c.target_joint_pos_obs(),
+            c.target_projected_gravity_b(), ema,
+            select("lin", [0, 1, 2, 3, 4]), select("ang", [0, 1, 2, 3, 4]),
+            select("gravity", [0, 1, 2, 3, 4]), select("joint", [0, 1, 2, 3, 4, 8]),
+            action.buffer.reshape(n, -1),
+        ], -1)
+    ids, _ = env.scene["robot"].find_bodies(("pelvis", "torso_link", ".*ankle_roll_link"))
+    forces = env.scene["feet_ground_contact"].data.force_history.mean(2)
+    weight = env.sim.mj_model.body_mass.sum() * 9.81
+    return torch.cat([
+        c.force_priv(), c.yield_command(), c.asset.data.body_pos_w[:, ids, 2],
+        (forces / weight).clamp(-10, 10).reshape(n, -1), ema,
+        select("ang", list(range(9))), select("gravity", list(range(9))),
+        select("joint", list(range(9))), action.applied,
+        env.scene["robot"].data.qfrc_actuator,
+    ], -1)
+
+
+def critic_error(env):
+    return get_task(env)._cum_error

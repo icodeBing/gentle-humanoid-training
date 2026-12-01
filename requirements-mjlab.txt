@@ -1,0 +1,5 @@
+# Isolated Python 3.12 recommended (mjlab supports >=3.10,<3.14).
+# Install on the GPU server; do not install the Isaac setup.py here.
+mjlab==1.6.1
+PyYAML>=6.0
+pytest>=8.0
