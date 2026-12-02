@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sim2sim.build_asset import build_asset, DEFAULT_CONFIG, DEFAULT_USD, resolve
 from sim2sim.control import ActionProcessor, Proprioception, envelope
 from sim2sim.runtime import Simulation, Load
+from sim2sim.interaction import ConstantForce
 
 
 def metadata():
@@ -60,6 +61,25 @@ class ControlTests(unittest.TestCase):
         self.meta['observation_terms'] = dict(reversed(list(self.meta['observation_terms'].items())))
         with self.assertRaisesRegex(ValueError, 'schema'):
             Proprioception(self.meta, np.zeros(29), np.eye(3))
+
+    def test_constant_force_keys_and_target_binding(self):
+        force = ConstantForce(['left_hand_mimic', 'right_hand_mimic'])
+        self.assertFalse(force.active)
+        force.handle_key(ord('4'))
+        force.handle_key(ord('Y'))
+        force.handle_key(ord('V'))
+        force.handle_key(ord('F'))
+        np.testing.assert_array_equal(force.force, [0, -25, 0])
+        force.handle_key(ord('B'))
+        self.assertEqual(force.body, 'right_hand_mimic')
+        force.handle_key(ord('J'), 'torso_link')
+        self.assertEqual(force.body, 'torso_link')
+        force.handle_key(ord('U'))
+        self.assertEqual(force.magnitude, 24)
+        force.handle_key(ord('I'))
+        self.assertEqual(force.magnitude, 25)
+        force.handle_key(ord('0'))
+        np.testing.assert_array_equal(force.force, 0)
 
     def test_force_envelope_release_and_per_body_semantics(self):
         expected = {0:0,3:0,3.5:.5,4:1,10:1,11.5:.5,12:0,13:0}
@@ -133,6 +153,31 @@ class AssetTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('SETTLE_EXPORT_DIR'), 'Set SETTLE_EXPORT_DIR for actual ONNX closed-loop verification')
 class RealPolicyTests(unittest.TestCase):
+    def test_constant_force_is_world_fixed_and_does_not_decay(self):
+        sim = Simulation(os.environ['SETTLE_EXPORT_DIR'])
+        sim.constant_force = ConstantForce(sim.interaction_bodies)
+        sim.constant_force.handle_key(ord('4'))
+        sim.constant_force.handle_key(ord('F'))
+        load = Load(sim, 'off', ['left_hand_mimic'], 0, [1, 0, 0], 3, 12, 1, 100, .2)
+        for _ in range(150):
+            row = sim.step(load)
+            self.assertEqual(row['constant_fx'], 25)
+            self.assertEqual(row['constant_fy'], 0)
+        # Even after translation/rotation the force stays +world X, not body X.
+        sim.data.qpos[:3] += [1, 2, .1]
+        sim.data.qpos[3:7] = [np.sqrt(.5), 0, 0, np.sqrt(.5)]
+        mujoco.mj_forward(sim.model, sim.data)
+        sim.apply_external_wrenches(load, sim.data.time)
+        body = sim.model.body('left_hand_mimic').id
+        np.testing.assert_array_equal(sim.data.xfrc_applied[body, :3], [25, 0, 0])
+        sim.constant_force.handle_key(ord('0'))
+        sim.apply_external_wrenches(load, sim.data.time)
+        np.testing.assert_array_equal(sim.data.xfrc_applied, 0)
+        sim.constant_force.handle_key(ord('F'))
+        sim.reset()
+        self.assertFalse(sim.constant_force.active)
+        np.testing.assert_array_equal(sim.last_constant_force, 0)
+
     def test_mouse_drag_wrench_adds_to_load_and_releases(self):
         sim = Simulation(os.environ['SETTLE_EXPORT_DIR'])
         load = Load(sim, 'stable', ['left_wrist_roll_link'], 10, [1, 0, 0], 0, 12, 0, 100, .2)

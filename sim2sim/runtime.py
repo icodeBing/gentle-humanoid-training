@@ -16,6 +16,7 @@ import yaml
 
 from .build_asset import build_asset, DEFAULT_CONFIG
 from .control import ActionProcessor, Proprioception, envelope
+from .interaction import ConstantForce
 
 
 class Simulation:
@@ -72,6 +73,7 @@ class Simulation:
             raise ValueError('ONNX input does not match the metadata')
         if len(outs) != 1 or outs[0].name != 'action' or outs[0].shape[-1] != 29:
             raise ValueError('ONNX must return one 29-dimensional action tensor')
+        self.constant_force = None
         self.interaction_bodies = [n for n in ('left_shoulder_yaw_link', 'right_shoulder_yaw_link',
                                               'left_wrist_roll_link', 'right_wrist_roll_link',
                                               'left_hand_mimic', 'right_hand_mimic')]
@@ -90,6 +92,9 @@ class Simulation:
         self.reference_velocity = np.zeros(3)
         self.last_mouse_wrench = np.zeros_like(self.data.xfrc_applied)
         self.last_perturb = None
+        self.last_constant_force = np.zeros(3)
+        if getattr(self, "constant_force", None) is not None:
+            self.constant_force.active = False
 
     def apply_external_wrenches(self, load, time, perturb=None):
         """Recompute mouse spring/damping at EVERY physics substep.
@@ -100,12 +105,16 @@ class Simulation:
         selected body's wrench. No pose editing/teleporting is used.
         """
         self.data.xfrc_applied[:] = 0
-        if perturb is not None:
+        if perturb is not None and not (getattr(self, 'constant_force', None) and self.constant_force.active):
             mujoco.mjv_applyPerturbForce(self.model, self.data, perturb)
         self.last_mouse_wrench[:] = self.data.xfrc_applied
         scripted = load.forces(self, time)
         for body, force in scripted.items():
             self.data.xfrc_applied[self.model.body(body).id, :3] += force
+        self.last_constant_force[:] = 0
+        if self.constant_force is not None:
+            self.constant_force.apply(self.model, self.data)
+            self.last_constant_force[:] = self.constant_force.force
         return scripted
 
     @property
@@ -184,6 +193,9 @@ class Simulation:
                    vx=linear[0], vy=linear[1], vz=linear[2], yaw=np.arctan2(self.rotation[1, 0], self.rotation[0, 0]),
                    tilt=float(np.arccos(np.clip(self.rotation[2, 2], -1, 1))),
                    fx=total[0], fy=total[1], fz=total[2], safe=self.safe,
+                   constant_active=bool(self.constant_force and self.constant_force.active),
+                   constant_body=self.constant_force.body if self.constant_force else '',
+                   constant_fx=self.last_constant_force[0], constant_fy=self.last_constant_force[1], constant_fz=self.last_constant_force[2],
                    mouse_fx=mouse_begin[0], mouse_fy=mouse_begin[1], mouse_fz=mouse_begin[2],
                    mouse_body=self.model.body(perturb.select).name if perturb is not None and perturb.select > 0 else '',
                    mouse_active=bool(perturb is not None and (perturb.active or perturb.active2)),
@@ -307,8 +319,11 @@ def main(argv=None):
         if not args.headless:
             from mujoco import viewer as mj_viewer
             viewer = mj_viewer.launch_passive(sim.model, sim.data, key_callback=keys.put)
+            sim.constant_force = ConstantForce(sim.interaction_bodies)
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 2.7, 135, -18
             print('[Mouse] Double-left-click a link, then Ctrl+right-drag to push/pull; Shift changes drag plane. Ctrl+left-drag applies torque. Space=pause, R=reset, Q=quit.', flush=True)
+            print('[Constant force] B: cycle training points | J: bind selected link | 1/2/3/4: 5/10/15/25N | U/I: -/+1N | X/Y/Z: world axis | V: reverse | F: on/off | 0: release', flush=True)
+            update_overlay(viewer, sim, False)
             viewer.sync()
         if args.video:
             import imageio.v2 as imageio
@@ -327,6 +342,8 @@ def main(argv=None):
                     key = keys.get()
                     if key == ord('Q'):
                         quit_requested = True
+                    elif handle_force_key(viewer, sim, key):
+                        pass
                     elif key == 32:
                         paused = not paused
                     elif key == ord('R'):
@@ -341,13 +358,15 @@ def main(argv=None):
                 if quit_requested:
                     break
                 while viewer and paused and viewer.is_running():
-                    viewer.set_texts((None, None, 'PAUSED | Space: resume | R: reset | Q: quit', ''))
+                    update_overlay(viewer, sim, True)
                     viewer.sync()
                     time.sleep(.02)
                     next_deadline = time.perf_counter()
                     if not keys.empty():
                         key = keys.get()
-                        if key == 32:
+                        if handle_force_key(viewer, sim, key):
+                            pass
+                        elif key == 32:
                             paused = False
                         elif key == ord('Q'):
                             quit_requested = True
@@ -366,6 +385,8 @@ def main(argv=None):
                 if viewer:
                     with viewer.lock():
                         perturb = copy.copy(viewer.perturb)
+                        if sim.constant_force.active:
+                            perturb.active = perturb.active2 = 0
                 row = sim.step(load, perturb)
                 row['episode'] = episode
                 row['elapsed_simulation'] = (len(rows) + 1) * sim.control_dt
@@ -441,16 +462,34 @@ def main(argv=None):
     return summary
 
 
+def handle_force_key(viewer, sim, key):
+    with viewer.lock():
+        selected = viewer.perturb.select
+        name = sim.model.body(selected).name if selected > 0 else None
+        handled = sim.constant_force.handle_key(key, name)
+        if handled and sim.constant_force.active:
+            # Clear the native drag so it cannot add a spring to the constant
+            # force. Scripted CLI loads, if explicitly requested, still add.
+            viewer.perturb.active = viewer.perturb.active2 = 0
+    return handled
+
+
 def update_overlay(viewer, sim, paused):
     with viewer.lock():
         selected = viewer.perturb.select
         name = sim.model.body(selected).name if selected > 0 else '(double-click a link)'
     force = np.linalg.norm(sim.last_mouse_wrench[:, :3].sum(axis=0))
-    torque = np.linalg.norm(sim.last_mouse_wrench[:, 3:].sum(axis=0))
-    viewer.set_texts((None, None,
-                     'Policy running | Space: pause | R: reset | Q: quit',
-                     f'Selected: {name} | Mouse force: {force:.1f} N | Torque: {torque:.2f} Nm | Safe: {sim.safe:g} N\n'
-                     'Double-left-click: select | Ctrl+right-drag: force | +Shift: other plane | Ctrl+left-drag: torque'))
+    cf = sim.constant_force
+    status = 'PAUSED' if paused else 'Policy running'
+    text = (f'Selected: {name} | Mouse: {force:.1f} N | Safe: {sim.safe:g} N\n'
+            f'Constant: {"ON" if cf.active else "OFF"} | Target: {cf.body} | Set: {cf.magnitude:g} N | '
+            f'World direction: {cf.direction.tolist()} | Applied: {np.linalg.norm(sim.last_constant_force):.1f} N\n'
+            'F: on/off | 0: release | B: training point | J: bind selected link\n'
+            '1/2/3/4: 5/10/15/25N | U/I: -/+1N | X/Y/Z: axis | V: reverse\n'
+            'Mouse spring (constant OFF): Ctrl+right-drag | +Shift: other plane | Ctrl+left-drag: torque')
+    if cf.message:
+        text += '\n' + cf.message
+    viewer.set_texts((None, None, status + ' | Space: pause | R: reset | Q: quit', text))
 
 
 def draw_forces(scene, sim, load):
@@ -458,6 +497,12 @@ def draw_forces(scene, sim, load):
     # empty and must be cleared each frame.
     if scene.maxgeom == 0:
         return
+    if sim.constant_force is not None and np.linalg.norm(sim.last_constant_force) > 1e-8 and scene.ngeom < scene.maxgeom:
+        start = sim.data.xipos[sim.model.body(sim.constant_force.body).id].copy()
+        geom = scene.geoms[scene.ngeom]
+        mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_ARROW, np.zeros(3), np.zeros(3), np.eye(3).ravel(), np.array([.2, 1., .35, 1.]))
+        mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_ARROW, .014, start, start + sim.last_constant_force * .012)
+        scene.ngeom += 1
     if sim.last_perturb is not None:
         pert = sim.last_perturb
         if pert.select > 0 and np.linalg.norm(sim.last_mouse_wrench[pert.select, :3]) > 1e-8 and scene.ngeom < scene.maxgeom:
