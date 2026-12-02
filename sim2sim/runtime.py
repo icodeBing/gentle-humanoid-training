@@ -1,5 +1,8 @@
 """CPU closed-loop MuJoCo runner for exported Isaac SETTLE students."""
 import argparse
+import copy
+import itertools
+import queue
 import csv
 import hashlib
 import json
@@ -53,14 +56,10 @@ class Simulation:
         self.root = self.model.body('pelvis').id
         self.feet = [self.model.body(n + '_ankle_roll_link').id for n in ('left', 'right')]
         self.safe = safe
-        self.data.qpos[:7] = [0, 0, self.cfg['root_height'], 1, 0, 0, 0]
-        self.data.qpos[self.qids] = meta['default_joint_pos']
-        self.data.ctrl[self.aids] = meta['default_joint_pos']
-        mujoco.mj_forward(self.model, self.data)
-        self.action = ActionProcessor(meta, self.cfg, self.decimation, seed, randomize_action, delay)
-        self.obs = Proprioception(meta, self.q, self.rotation, noise, seed)
-        # Isaac _reset() returns zero observations before its first step.
-        self.current_obs = np.zeros((1, meta['in_shapes'][0][-1]), dtype=np.float32)
+        self.seed, self.noise = seed, noise
+        self.randomize_action, self.fixed_delay = randomize_action, delay
+        self.inference_times = []
+        self.reset()
         measured = self.obs.observation(self.rotation, self.action.buffer, self.safe)
         if measured.shape != self.current_obs.shape:
             raise ValueError(f'Observation assembly shape {measured.shape} differs from exported shape {self.current_obs.shape}')
@@ -73,12 +72,41 @@ class Simulation:
             raise ValueError('ONNX input does not match the metadata')
         if len(outs) != 1 or outs[0].name != 'action' or outs[0].shape[-1] != 29:
             raise ValueError('ONNX must return one 29-dimensional action tensor')
-        self.reference_velocity = np.zeros(3)
-        self.initial_yaw = 0.
-        self.inference_times = []
         self.interaction_bodies = [n for n in ('left_shoulder_yaw_link', 'right_shoulder_yaw_link',
                                               'left_wrist_roll_link', 'right_wrist_roll_link',
                                               'left_hand_mimic', 'right_hand_mimic')]
+
+    def reset(self):
+        """Reset simulator, policy histories and filters without replacing m/d."""
+        mujoco.mj_resetData(self.model, self.data)
+        self.data.qpos[:7] = [0, 0, self.cfg['root_height'], 1, 0, 0, 0]
+        self.data.qpos[self.qids] = self.meta['default_joint_pos']
+        self.data.ctrl[self.aids] = self.meta['default_joint_pos']
+        mujoco.mj_forward(self.model, self.data)
+        self.action = ActionProcessor(self.meta, self.cfg, self.decimation, self.seed,
+                                      self.randomize_action, self.fixed_delay)
+        self.obs = Proprioception(self.meta, self.q, self.rotation, self.noise, self.seed)
+        self.current_obs = np.zeros((1, self.meta['in_shapes'][0][-1]), dtype=np.float32)
+        self.reference_velocity = np.zeros(3)
+        self.last_mouse_wrench = np.zeros_like(self.data.xfrc_applied)
+        self.last_perturb = None
+
+    def apply_external_wrenches(self, load, time, perturb=None):
+        """Recompute mouse spring/damping at EVERY physics substep.
+
+        Viewer.sync() writes mouse forces, but the scripted-load clearing used
+        to erase them before mj_step. Reapply the perturbation snapshot first;
+        then ADD scripted loads because mjv_applyPerturbForce overwrites the
+        selected body's wrench. No pose editing/teleporting is used.
+        """
+        self.data.xfrc_applied[:] = 0
+        if perturb is not None:
+            mujoco.mjv_applyPerturbForce(self.model, self.data, perturb)
+        self.last_mouse_wrench[:] = self.data.xfrc_applied
+        scripted = load.forces(self, time)
+        for body, force in scripted.items():
+            self.data.xfrc_applied[self.model.body(body).id, :3] += force
+        return scripted
 
     @property
     def q(self):
@@ -115,10 +143,12 @@ class Simulation:
                         slip[k] = max(slip[k], float(np.linalg.norm(at_contact[:2])))
         return forces, slip
 
-    def step(self, load):
+    def step(self, load, perturb=None):
         t = self.data.time
-        force_input = load.forces(self, t)
-        total = sum(force_input.values(), np.zeros(3))
+        self.last_perturb = perturb
+        force_input = self.apply_external_wrenches(load, t, perturb)
+        total = self.data.xfrc_applied[:, :3].sum(axis=0).copy()
+        mouse_begin = self.last_mouse_wrench[:, :3].sum(axis=0).copy()
         planar = total.copy()
         planar[2] = 0
         excess = planar * max(np.linalg.norm(planar) - self.safe, 0) / max(np.linalg.norm(planar), 1e-6)
@@ -134,12 +164,7 @@ class Simulation:
         for substep in range(self.decimation):
             target = self.action.target(substep)
             self.data.ctrl[self.aids] = target
-            self.data.xfrc_applied[:] = 0
-            force_input = load.forces(self, t)
-            for body, force in force_input.items():
-                # xfrc_applied is world wrench at this body's COM, matching
-                # PhysX apply_forces... with no explicit application position.
-                self.data.xfrc_applied[self.model.body(body).id, :3] += force
+            force_input = self.apply_external_wrenches(load, t, perturb)
             mujoco.mj_step(self.model, self.data)
             # Refresh xposes/COM at the end of the step for observation timing.
             mujoco.mj_forward(self.model, self.data)
@@ -159,6 +184,9 @@ class Simulation:
                    vx=linear[0], vy=linear[1], vz=linear[2], yaw=np.arctan2(self.rotation[1, 0], self.rotation[0, 0]),
                    tilt=float(np.arccos(np.clip(self.rotation[2, 2], -1, 1))),
                    fx=total[0], fy=total[1], fz=total[2], safe=self.safe,
+                   mouse_fx=mouse_begin[0], mouse_fy=mouse_begin[1], mouse_fz=mouse_begin[2],
+                   mouse_body=self.model.body(perturb.select).name if perturb is not None and perturb.select > 0 else '',
+                   mouse_active=bool(perturb is not None and (perturb.active or perturb.active2)),
                    vref_x=self.reference_velocity[0], vref_y=self.reference_velocity[1],
                    velocity_error=float(np.linalg.norm(linear[:2] - self.reference_velocity[:2])),
                    left_fz=foot[0, 2], right_fz=foot[1, 2],
@@ -182,6 +210,8 @@ class Simulation:
         for body in self.interaction_bodies:
             for axis, value in zip('xyz', force_input.get(body, np.zeros(3))):
                 row[f'{body}_force_last_{axis}'] = value
+        row['mouse_force_last_N'] = float(np.linalg.norm(self.last_mouse_wrench[:, :3].sum(axis=0)))
+        row['mouse_torque_last_Nm'] = float(np.linalg.norm(self.last_mouse_wrench[:, 3:].sum(axis=0)))
         return row
 
 
@@ -218,7 +248,7 @@ def main(argv=None):
     p.add_argument('--export-dir', required=True, type=Path)
     p.add_argument('--config', type=Path, default=DEFAULT_CONFIG)
     p.add_argument('--xml', type=Path, help='Override generated training-USD model; requires named joints and hand bodies')
-    p.add_argument('--duration', type=float, default=15.)
+    p.add_argument('--duration', type=float, default=None, help='GUI default: until window closes; headless default: 15s. GUI --duration 0 is unlimited.')
     p.add_argument('--physics-dt', type=float, help='Must match metadata; this profile preserves source substep timing')
     p.add_argument('--headless', action='store_true')
     p.add_argument('--video', type=Path)
@@ -239,9 +269,13 @@ def main(argv=None):
     p.add_argument('--delay', type=int, default=None, help='Fixed physics-step delay, default zero')
     p.add_argument('--allow-fall', action='store_true', help='Keep simulating after termination for diagnostics')
     args = p.parse_args(argv)
+    if args.duration is None:
+        args.duration = 15. if args.headless else 0.
     numbers = [args.duration, args.safe, args.force, args.start, args.end, args.ramp, args.spring_k, args.spring_offset, *args.direction]
-    if not np.isfinite(numbers).all() or args.duration <= 0 or not 5 <= args.safe <= 15 or min(args.force, args.start, args.ramp, args.spring_k, args.spring_offset) < 0:
-        p.error('Parameters must be finite; duration > 0, safe in 5..15, loads/times non-negative')
+    if not np.isfinite(numbers).all() or args.duration < 0 or not 5 <= args.safe <= 15 or min(args.force, args.start, args.ramp, args.spring_k, args.spring_offset) < 0:
+        p.error('Parameters must be finite; duration >= 0, safe in 5..15, loads/times non-negative')
+    if args.headless and args.duration == 0:
+        p.error('Headless runs require a positive duration')
     if args.physics_dt is not None and (not np.isfinite(args.physics_dt) or args.physics_dt <= 0):
         p.error('physics-dt must be finite and positive')
     if len(set(args.force_bodies)) != len(args.force_bodies):
@@ -267,11 +301,15 @@ def main(argv=None):
     print(f'[Sim2Sim] CPU: policy [1,{sim.current_obs.shape[-1]}] -> action [1,29]; dt={sim.dt:g}, control_dt={sim.control_dt:g}', flush=True)
     print(f'[Sim2Sim] Logs: {output.resolve()}', flush=True)
     wall_start = time.perf_counter()
+    keys = queue.SimpleQueue()
+    paused, episode = False, 0
     try:
         if not args.headless:
             from mujoco import viewer as mj_viewer
-            viewer = mj_viewer.launch_passive(sim.model, sim.data)
+            viewer = mj_viewer.launch_passive(sim.model, sim.data, key_callback=keys.put)
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 2.7, 135, -18
+            print('[Mouse] Double-left-click a link, then Ctrl+right-drag to push/pull; Shift changes drag plane. Ctrl+left-drag applies torque. Space=pause, R=reset, Q=quit.', flush=True)
+            viewer.sync()
         if args.video:
             import imageio.v2 as imageio
             args.video.parent.mkdir(parents=True, exist_ok=True)
@@ -279,10 +317,58 @@ def main(argv=None):
             renderer = mujoco.Renderer(sim.model, height=720, width=960)
         with (output / 'motion.csv').open('w', newline='') as stream:
             csv_writer = None
-            for step in range(int(np.ceil(args.duration / sim.control_dt))):
+            next_deadline = time.perf_counter()
+            steps = range(int(np.ceil(args.duration / sim.control_dt))) if args.duration else itertools.count()
+            for step in steps:
                 if viewer and not viewer.is_running():
                     break
-                row = sim.step(load)
+                quit_requested = False
+                while not keys.empty():
+                    key = keys.get()
+                    if key == ord('Q'):
+                        quit_requested = True
+                    elif key == 32:
+                        paused = not paused
+                    elif key == ord('R'):
+                        with viewer.lock():
+                            viewer.perturb.active = 0
+                            viewer.perturb.active2 = 0
+                            sim.reset()
+                        load = Load(sim, args.force_mode, args.force_bodies, args.force, args.direction,
+                                    args.start, args.end, args.ramp, args.spring_k, args.spring_offset)
+                        episode += 1
+                        print('[Sim2Sim] Reset to initial pose and cleared policy/action histories.', flush=True)
+                if quit_requested:
+                    break
+                while viewer and paused and viewer.is_running():
+                    viewer.set_texts((None, None, 'PAUSED | Space: resume | R: reset | Q: quit', ''))
+                    viewer.sync()
+                    time.sleep(.02)
+                    next_deadline = time.perf_counter()
+                    if not keys.empty():
+                        key = keys.get()
+                        if key == 32:
+                            paused = False
+                        elif key == ord('Q'):
+                            quit_requested = True
+                            break
+                        elif key == ord('R'):
+                            with viewer.lock():
+                                viewer.perturb.active = viewer.perturb.active2 = 0
+                                sim.reset()
+                            load = Load(sim, args.force_mode, args.force_bodies, args.force, args.direction,
+                                        args.start, args.end, args.ramp, args.spring_k, args.spring_offset)
+                            episode += 1
+                            paused = False
+                if quit_requested or (viewer and not viewer.is_running()):
+                    break
+                perturb = None
+                if viewer:
+                    with viewer.lock():
+                        perturb = copy.copy(viewer.perturb)
+                row = sim.step(load, perturb)
+                row['episode'] = episode
+                row['elapsed_simulation'] = (len(rows) + 1) * sim.control_dt
                 rows.append(row)
                 if csv_writer is None:
                     csv_writer = csv.DictWriter(stream, fieldnames=list(row))
@@ -296,8 +382,10 @@ def main(argv=None):
                     with viewer.lock():
                         viewer.user_scn.ngeom = 0
                         draw_forces(viewer.user_scn, sim, load)
+                    update_overlay(viewer, sim, paused)
                     viewer.sync()
-                    time.sleep(max(0., row['time'] - (time.perf_counter() - wall_start)))
+                    next_deadline += sim.control_dt
+                    time.sleep(max(0., next_deadline - time.perf_counter()))
                 if renderer:
                     camera = mujoco.MjvCamera()
                     camera.lookat[:] = sim.data.xpos[sim.root]
@@ -306,8 +394,12 @@ def main(argv=None):
                     draw_forces(renderer.scene, sim, load)
                     writer.append_data(renderer.render())
                 if row['fallen'] and not args.allow_fall:
-                    print(f"[Sim2Sim] Fall termination at t={row['time']:.2f}s", flush=True)
-                    break
+                    if viewer:
+                        paused = True
+                        print(f"[Sim2Sim] Fall at t={row['time']:.2f}s. Paused; press R to reset, or Q to quit.", flush=True)
+                    else:
+                        print(f"[Sim2Sim] Fall termination at t={row['time']:.2f}s", flush=True)
+                        break
     finally:
         if viewer:
             viewer.close()
@@ -319,13 +411,14 @@ def main(argv=None):
     if not rows:
         raise RuntimeError('No simulation steps completed')
     inference = np.asarray(sim.inference_times) * 1000
-    summary = dict(completed_duration=rows[-1]['time'], requested_duration=args.duration,
+    summary = dict(completed_duration=len(rows) * sim.control_dt, last_episode_time=rows[-1]['time'], requested_duration=args.duration,
+                   elapsed_simulation=len(rows) * sim.control_dt, episodes=episode + 1,
                    fallen=any(r['fallen'] for r in rows), min_root_height=min(r['z'] for r in rows),
                    max_tilt_rad=max(r['tilt'] for r in rows), wall_seconds=elapsed,
-                   simulation_seconds_per_wall_second=rows[-1]['time'] / elapsed,
+                   simulation_seconds_per_wall_second=len(rows) * sim.control_dt / elapsed,
                    inference_ms_mean=float(inference.mean()), inference_ms_p99=float(np.quantile(inference, .99)),
                    observation_dim=sim.current_obs.shape[-1], no_force_speed_mean=float(np.mean([np.hypot(r['vx'], r['vy']) for r in rows if np.hypot(r['fx'], r['fy']) < 1e-6])) if any(np.hypot(r['fx'], r['fy']) < 1e-6 for r in rows) else None)
-    plateau = [r for r in rows if args.start + args.ramp <= r['time'] <= args.end - args.ramp]
+    plateau = [r for r in rows if r['episode'] == episode and args.start + args.ramp <= r['time'] <= args.end - args.ramp]
     if args.force_mode != 'off' and plateau:
         summary['hold'] = dict(speed_mean=float(np.mean([np.hypot(r['vx'], r['vy']) for r in plateau])),
                                vx_mean=float(np.mean([r['vx'] for r in plateau])), vy_mean=float(np.mean([r['vy'] for r in plateau])),
@@ -340,7 +433,7 @@ def main(argv=None):
             for side in ('left', 'right'):
                 contact = [r for r in steady if r[f'{side}_fz'] > 1.]
                 summary['steady'][f'{side}_contact_slip_mean'] = float(np.mean([r[f'{side}_contact_slip'] for r in contact])) if contact else None
-    recovery = [r for r in rows if r['time'] >= max(args.end + 1., rows[-1]['time'] - 1.)]
+    recovery = [r for r in rows if r['episode'] == episode and r['time'] >= max(args.end + 1., rows[-1]['time'] - 1.)]
     if recovery:
         summary['recovery_speed_mean'] = float(np.mean([np.hypot(r['vx'], r['vy']) for r in recovery]))
     (output / 'summary.json').write_text(json.dumps(summary, indent=2))
@@ -348,11 +441,32 @@ def main(argv=None):
     return summary
 
 
+def update_overlay(viewer, sim, paused):
+    with viewer.lock():
+        selected = viewer.perturb.select
+        name = sim.model.body(selected).name if selected > 0 else '(double-click a link)'
+    force = np.linalg.norm(sim.last_mouse_wrench[:, :3].sum(axis=0))
+    torque = np.linalg.norm(sim.last_mouse_wrench[:, 3:].sum(axis=0))
+    viewer.set_texts((None, None,
+                     'Policy running | Space: pause | R: reset | Q: quit',
+                     f'Selected: {name} | Mouse force: {force:.1f} N | Torque: {torque:.2f} Nm | Safe: {sim.safe:g} N\n'
+                     'Double-left-click: select | Ctrl+right-drag: force | +Shift: other plane | Ctrl+left-drag: torque'))
+
+
 def draw_forces(scene, sim, load):
     # Renderer starts with its model geoms; passive viewer's user scene starts
     # empty and must be cleared each frame.
     if scene.maxgeom == 0:
         return
+    if sim.last_perturb is not None:
+        pert = sim.last_perturb
+        if pert.select > 0 and np.linalg.norm(sim.last_mouse_wrench[pert.select, :3]) > 1e-8 and scene.ngeom < scene.maxgeom:
+            start = sim.data.xpos[pert.select] + sim.data.xmat[pert.select].reshape(3, 3) @ pert.localpos
+            end = start + sim.last_mouse_wrench[pert.select, :3] * .012
+            geom = scene.geoms[scene.ngeom]
+            mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_ARROW, np.zeros(3), np.zeros(3), np.eye(3).ravel(), np.array([1., .55, .1, 1.]))
+            mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_ARROW, .012, start, end)
+            scene.ngeom += 1
     for name, force in load.forces(sim, sim.data.time).items():
         if np.linalg.norm(force) < 1e-8 or scene.ngeom >= scene.maxgeom:
             continue

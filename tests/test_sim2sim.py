@@ -133,6 +133,53 @@ class AssetTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get('SETTLE_EXPORT_DIR'), 'Set SETTLE_EXPORT_DIR for actual ONNX closed-loop verification')
 class RealPolicyTests(unittest.TestCase):
+    def test_mouse_drag_wrench_adds_to_load_and_releases(self):
+        sim = Simulation(os.environ['SETTLE_EXPORT_DIR'])
+        load = Load(sim, 'stable', ['left_wrist_roll_link'], 10, [1, 0, 0], 0, 12, 0, 100, .2)
+        perturb = mujoco.MjvPerturb()
+        perturb.select = sim.model.body('left_wrist_roll_link').id
+        perturb.localpos[:] = [.10, .02, 0]
+        scene = mujoco.MjvScene(sim.model, maxgeom=1000)
+        camera = mujoco.MjvCamera()
+        mujoco.mjv_defaultFreeCamera(sim.model, camera)
+        mujoco.mjv_updateScene(sim.model, sim.data, mujoco.MjvOption(), None, camera,
+                             mujoco.mjtCatBit.mjCAT_ALL, scene)
+        mujoco.mjv_initPerturb(sim.model, sim.data, scene, perturb)
+        perturb.active = mujoco.mjtPertBit.mjPERT_TRANSLATE
+        perturb.refselpos[0] += .02
+        sim.apply_external_wrenches(load, 0, perturb)
+        mouse = sim.last_mouse_wrench[perturb.select].copy()
+        self.assertGreater(mouse[0], 0)
+        self.assertGreater(np.linalg.norm(mouse[3:]), 0)
+        np.testing.assert_allclose(sim.data.xfrc_applied[perturb.select, :3], mouse[:3] + [10, 0, 0])
+        row = sim.step(load, perturb)
+        self.assertGreater(row['mouse_fx'], 0)
+        self.assertGreater(row['mouse_force_last_N'], 0)
+        self.assertTrue(row['mouse_active'])
+        # Mouse release must clear its wrench while retaining the scripted load.
+        perturb.active = 0
+        sim.apply_external_wrenches(load, sim.data.time, perturb)
+        np.testing.assert_array_equal(sim.last_mouse_wrench, 0)
+        np.testing.assert_allclose(sim.data.xfrc_applied[perturb.select, :3], [10, 0, 0])
+
+    def test_reset_clears_all_policy_and_physics_history(self):
+        sim = Simulation(os.environ['SETTLE_EXPORT_DIR'])
+        model_id, data_id = id(sim.model), id(sim.data)
+        load = Load(sim, 'off', ['left_hand_mimic'], 0, [1, 0, 0], 3, 12, 1, 100, .2)
+        for _ in range(10):
+            sim.step(load)
+        self.assertGreater(sim.data.time, 0)
+        self.assertGreater(np.linalg.norm(sim.action.buffer), 0)
+        sim.reset()
+        self.assertEqual((model_id, data_id), (id(sim.model), id(sim.data)))
+        self.assertEqual(sim.data.time, 0)
+        np.testing.assert_array_equal(sim.current_obs, 0)
+        np.testing.assert_array_equal(sim.action.buffer, 0)
+        np.testing.assert_array_equal(sim.action.applied, 0)
+        np.testing.assert_array_equal(sim.obs.ema_world, 0)
+        np.testing.assert_array_equal(sim.data.xfrc_applied, 0)
+        np.testing.assert_allclose(sim.q, sim.meta['default_joint_pos'])
+
     def test_real_policy_stands_without_gpu(self):
         sim=Simulation(os.environ['SETTLE_EXPORT_DIR'])
         load=Load(sim,'off',['left_hand_mimic'],0,[1,0,0],3,12,1,100,.2)

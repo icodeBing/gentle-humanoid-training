@@ -180,6 +180,8 @@ bash scripts/run_sim2sim.sh --export-dir /path/to/G1SETTLE-export
 
 The runner reconstructs the robot from the checked-in training USD, maps joints
 by exported names, and reproduces the SETTLE observation histories and action
-processing. GUI, headless, video, fixed-force and spring tests are available.
+processing. The GUI runs continuously: double-left-click a link, then hold
+Ctrl and right-drag to apply force (Shift changes plane). Space pauses, R
+resets, Q exits. Headless, video, fixed-force and spring tests are also available.
 See [SIM2SIM.md](SIM2SIM.md) for commands, verified results, physical differences,
 and the compatibility requirements for future mjlab models.
