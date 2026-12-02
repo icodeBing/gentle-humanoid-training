@@ -20,6 +20,7 @@ setup(
         "tensordict==0.7.2",
         "torchrl==0.7.2",
         "onnxscript",
+        "onnx>=1.16",
         "onnxruntime"
     ],
 )

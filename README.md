@@ -120,6 +120,27 @@ python scripts/eval.py --run_path ${wandb_run_path} -p # p for play
 python scripts/eval.py --run_path ${wandb_run_path} -p --export # export the policy to onnx (sim2real)
 ```
 
+For a local checkpoint, export with one environment and no GUI:
+
+```bash
+python scripts/eval.py --checkpoint <run_dir>/files/checkpoint_final.pt --export-only
+```
+
+This writes `policy.onnx`, `policy.pt` (TorchScript, load with `torch.jit.load`),
+and `policy.json` under a new `scripts/exports/<task>-<timestamp>/` directory,
+then exits. The checkpoint must have its matching `cfg.yaml` beside it.
+Student exports (adapt/finetune) take one **raw**, unnormalized float32
+`policy` tensor `[batch, observation_dim]` and return one deterministic raw
+`action` tensor `[batch, 29]` for G1. Normalization is included; action scaling,
+delay, filtering and PD must be applied by the deployment controller.
+Teacher exports additionally require the privileged `priv` input.
+The exporter uses `dynamo=False` to avoid the ONNXScript `Gemm/transB`
+serialization failure. It checks the ONNX model, runs ONNX Runtime, compares
+four input cases against PyTorch (including batches 1 and 3), and verifies
+TorchScript reload. The rollout/deployment comparison also checks three cases.
+Only after all checks pass does it publish the files and print
+`[Export] Completed`. This verifies inference parity, not MuJoCo behavior.
+
 ### Visualizing the external force during replay
 
 `--video` runs headless, so the viewport-only debug arrows are not recorded. Add

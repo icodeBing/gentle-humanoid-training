@@ -13,7 +13,7 @@ from torchrl.envs.utils import set_exploration_type, ExplorationType
 from tensordict.nn import TensorDictSequential
 
 from active_adaptation.learning import ALGOS
-from active_adaptation.utils.export import export_onnx
+from active_adaptation.utils.export import DeploymentPolicy, export_onnx
 from scripts.utils.helpers import EpisodeStats, make_env_policy, ObsNorm
 
 def play(cfg):
@@ -28,37 +28,55 @@ def play(cfg):
     if cfg.export_policy:
         import time
         import copy
-        time_str = datetime.datetime.now().strftime("%m-%d_%H-%M")
-        fake_input = env.observation_spec[0].rand().cpu()
-        fake_input["is_init"] = torch.tensor(1, dtype=bool)
-        fake_input["context_adapt_hx"] = torch.zeros(128)
-        fake_input = fake_input.unsqueeze(0)
-
-        def test(m, x):
-            start = time.perf_counter()
-            for _ in range(1000):
-                m(x)
-            return (time.perf_counter() - start) / 1000
-        
         FILE_PATH = os.path.dirname(__file__)
-        
-        deploy_policy = copy.deepcopy(policy.get_rollout_policy("deploy"))
-        obs_norm = ObsNorm.from_vecnorm(vecnorm, deploy_policy.in_keys)
-        _policy = TensorDictSequential(obs_norm, deploy_policy).cpu()
-        
-        print(f"Inference time of policy: {test(_policy, fake_input)}")
+        try:
+            _policy = DeploymentPolicy(policy, vecnorm)
+            reference_policy = copy.deepcopy(policy.get_rollout_policy("eval")).cpu().eval()
+            obs_norm = ObsNorm.from_vecnorm(vecnorm, reference_policy.in_keys).cpu()
+            reference_policy = TensorDictSequential(obs_norm, reference_policy).eval()
+            generator = torch.Generator().manual_seed(0)
+            with torch.inference_mode(), set_exploration_type(ExplorationType.MODE):
+                for _ in range(3):
+                    # ObsNorm modifies TensorDict values in place; each check
+                    # must start from fresh raw, unnormalized observations.
+                    raw = env.observation_spec[0].zero().cpu().unsqueeze(0)
+                    for key in _policy.input_names:
+                        raw[key] = (torch.randn(raw[key].shape, generator=generator)
+                                    * getattr(_policy, f"{key}_scale")
+                                    + getattr(_policy, f"{key}_loc"))
+                    inputs = tuple(raw[key].clone() for key in _policy.input_names)
+                    torch.testing.assert_close(
+                        _policy(*inputs), reference_policy(raw.clone())["action"], rtol=1e-5, atol=1e-6,
+                    )
+                print("[Export] Original rollout / deterministic deployment parity passed (3 cases)")
+                start = time.perf_counter()
+                for _ in range(100):
+                    _policy(*inputs)
+                print(f"Inference time of policy: {(time.perf_counter() - start) / 100}")
 
-        time_str = datetime.datetime.now().strftime("%m-%d_%H-%M")
-        os.makedirs(os.path.join(FILE_PATH, "..", "exports", f"{cfg.task.name}-{time_str}"), exist_ok=True)
-        path = os.path.join(FILE_PATH, "..", "exports", f"{cfg.task.name}-{time_str}", "policy.pt")
-        torch.save(_policy, path)
-
-        meta = {}
-        meta["action_scaling"] = dict(cfg.task.action.get("action_scaling"))
-        # meta["stiffness"] = dict(cfg.task.robot.stiffness)
-        # meta["damping"] = dict(cfg.task.robot.damping)
-        # meta["effort_limit"] = dict(cfg.task.robot.effort_limit)
-        export_onnx(_policy, fake_input, path.replace(".pt", ".onnx"), meta)
+            time_str = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S-%f")
+            path = os.path.join(FILE_PATH, "..", "exports", f"{cfg.task.name}-{time_str}", "policy.onnx")
+            base_env = env.base_env
+            asset = base_env.scene["robot"]
+            action_manager = base_env.action_manager
+            meta = dict(
+                action_scaling=dict(cfg.task.action.get("action_scaling")),
+                joint_names=list(asset.joint_names),
+                action_joint_names=list(action_manager.joint_names),
+                default_joint_pos=asset.data.default_joint_pos[0].cpu().tolist(),
+                resolved_action_scaling=action_manager.action_scaling.cpu().tolist(),
+                observation_terms=OmegaConf.to_container(cfg.task.observation.policy, resolve=True),
+                control_dt=float(cfg.task.sim.step_dt),
+                isaac_physics_dt=float(cfg.task.sim.isaac_physics_dt),
+                source_checkpoint=os.path.abspath(cfg.checkpoint_path),
+            )
+            export_onnx(_policy, inputs, path, meta)
+        except Exception:
+            try:
+                env.close()
+            finally:
+                simulation_app.close()
+            raise
 
         if cfg.get("export_only", False):
             print(f"[Export] Completed: {os.path.dirname(os.path.abspath(path))}")
