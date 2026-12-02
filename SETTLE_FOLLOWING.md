@@ -10,7 +10,11 @@
 柔顺参考点／参考速度、仿真力和身体参考速度仅放入 `priv`，供教师编码；学生通过现有 adapt 模块预测隐特征。
 相对回合初始朝向的 cos/sin 保留在普通观测中，它由姿态状态计算，与未知外力无关，便于学生纠正持续偏航。
 因此，教师可用真实仿真载荷，学生动作推理不要求力或外力派生参考作为输入。
-学生用到的根部线速度／历史与相对初始朝向需要部署端状态估计支持；这里没有实现硬件部署驱动或状态估计器。
+学生观测已移除实际根部线速度及其历史，不要求部署端提供根速度估计。真实根速度的 EMA 和 5 帧历史仅留在 `priv`，供教师编码器与 critic 使用；速度奖励仍直接读取仿真真实根速度。相对初始朝向仍需要姿态估计支持。
+
+默认学生 `policy` 由 344 维变为 326 维，教师特权 `priv` 由 472 维变为 487 维。教师/学生 actor 仍共用普通观测布局，教师多出的速度信息经 `encoder_priv` 编入隐特征；学生 `adapt_module` 只由 326 维本体历史预测该特征，不新增显式速度或力估计头。teacher → adapt 的 actor 拷贝仍保持同维度。
+
+这是不对称观测训练，理论上可行，但运动历史不能保证在所有滑移、持续匀速或外力情形下恢复真实平移速度，因此必须重新验证学生跟随/制动性能，不能承诺与有速度输入时相同。
 
 上肢仍然积分：
 
@@ -73,14 +77,14 @@ M_body * dv_ref/dt = F_follow - D_body * v_ref
 
 ## 从头训练
 
-普通策略观测维度和奖励语义变化，必须为此版本重新训练教师。不要直接加载旧 settle checkpoint。
+本次修改改变了普通/特权观测布局和归一化维数，奖励保持原设计。必须重新训练 teacher → adapt → finetune，不能直接接旧 checkpoint。加载时会在归一化/权重加载前检查观测布局，结构错误直接报错。旧模型仍可使用自己保存的 cfg.yaml 回放。
 在原本可以运行 Isaac 的训练环境执行，4096 环境按显存调整：
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python scripts/train.py \
   task=G1/G1_settle +exp=train \
   task.num_envs=4096 total_frames=2000000000 \
-  wandb.mode=offline exp_name=G1SETTLE-threshold-v3-teacher
+  wandb.mode=offline exp_name=G1SETTLE-no-root-velocity-teacher
 ```
 
 先验证教师在 10/15/25 N、safe=15 下的站立／跟随／平衡，再进入学生阶段：
@@ -90,13 +94,13 @@ TEACHER=/实际的新教师训练目录/files/checkpoint_final.pt
 CUDA_VISIBLE_DEVICES=0 python scripts/train.py \
   task=G1/G1_settle +exp=adapt checkpoint_path="$TEACHER" \
   task.num_envs=4096 total_frames=1000000000 \
-  wandb.mode=offline exp_name=G1SETTLE-threshold-v3-adapt
+  wandb.mode=offline exp_name=G1SETTLE-no-root-velocity-adapt
 
 ADAPTED=/实际的adapt训练目录/files/checkpoint_final.pt
 CUDA_VISIBLE_DEVICES=0 python scripts/train.py \
   task=G1/G1_settle +exp=finetune checkpoint_path="$ADAPTED" \
   task.num_envs=4096 total_frames=2000000000 \
-  wandb.mode=offline exp_name=G1SETTLE-threshold-v3-student
+  wandb.mode=offline exp_name=G1SETTLE-no-root-velocity-student
 ```
 
 沿用现有 PPO 实现：train 执行教师并训练特征预测；adapt 执行学生、训练特征预测；finetune 用 PPO 更新学生。

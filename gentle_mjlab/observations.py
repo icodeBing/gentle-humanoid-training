@@ -5,6 +5,10 @@ import torch
 from .compat import quat_apply_inverse
 
 
+# Schema 1 exposed root linear velocity in the student's policy group.
+SETTLE_SCHEMA = 2
+
+
 class Proprioception:
     def __init__(self, env):
         self.env = env
@@ -48,7 +52,6 @@ def proprioception(env, privileged=False):
     c, p = term.task, term.proprio
     n = env.num_envs
     h = p.history if privileged else p.noisy
-    ema = quat_apply_inverse(c.asset.data.root_quat_w, p.ema_velocity)
     action = env.action_manager.get_term("joint_pos")
     # Source joint histories are absolute angles minus the randomized motor
     # offset; the nominal pose is already a separate policy observation.
@@ -63,17 +66,19 @@ def proprioception(env, privileged=False):
     if not privileged:
         return torch.cat([
             c.command(), c.heading_command(), c.target_joint_pos_obs(),
-            c.target_projected_gravity_b(), ema,
-            select("lin", [0, 1, 2, 3, 4]), select("ang", [0, 1, 2, 3, 4]),
+            c.target_projected_gravity_b(), select("ang", [0, 1, 2, 3, 4]),
             select("gravity", [0, 1, 2, 3, 4]), select("joint", [0, 1, 2, 3, 4, 8]),
             action.buffer.reshape(n, -1),
         ], -1)
     ids, _ = env.scene["robot"].find_bodies(("pelvis", "torso_link", ".*ankle_roll_link"))
     forces = env.scene["feet_ground_contact"].data.force_history.mean(2)
     weight = env.sim.mj_model.body_mass.sum() * 9.81
+    # Only the teacher encoder and critic can access true velocity/its history.
+    ema = quat_apply_inverse(c.asset.data.root_quat_w, p.ema_velocity)
     return torch.cat([
         c.force_priv(), c.yield_command(), c.asset.data.body_pos_w[:, ids, 2],
         (forces / weight).clamp(-10, 10).reshape(n, -1), ema,
+        select("lin", [0, 1, 2, 3, 4]),
         select("ang", list(range(9))), select("gravity", list(range(9))),
         select("joint", list(range(9))), action.applied,
         env.scene["robot"].data.qfrc_actuator,

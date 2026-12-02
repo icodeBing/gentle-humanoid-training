@@ -10,7 +10,7 @@ import torch
 
 from gentle_mjlab.compat import EntityBridge, quat_apply, quat_apply_inverse
 from gentle_mjlab.standing import StandingImpedanceCommand
-from gentle_mjlab.observations import Proprioception
+from gentle_mjlab.observations import Proprioception, proprioception
 from test_standing_stable import make_command
 
 
@@ -27,6 +27,38 @@ def port_command(**kwargs):
 
 
 class MjlabEquationTests(unittest.TestCase):
+    def test_student_has_no_velocity_input_but_teacher_and_reward_do(self):
+        _, c = port_command(magnitude=25.)
+        c.threshold_following = True
+        c.asset.data.root_quat_w[:] = torch.tensor([[1., 0., 0., 0.]])
+        robot = SimpleNamespace(num_joints=29, data=SimpleNamespace(
+            joint_pos=torch.zeros(1, 29), qfrc_actuator=torch.zeros(1, 29)),
+            find_bodies=lambda patterns: ([0, 1, 2, 3], []))
+        action = SimpleNamespace(target_ids=torch.arange(29), offset=torch.zeros(1, 29),
+            base_offset=torch.zeros(1, 29), buffer=torch.zeros(1, 3, 29), applied=torch.zeros(1, 29))
+        c.target_joint_pos_obs = lambda: torch.zeros(1, 29)
+        c.target_projected_gravity_b = lambda: torch.tensor([[0., 0., -1.]])
+        sensor = SimpleNamespace(data=SimpleNamespace(force_history=torch.zeros(1, 2, 4, 3)))
+        env = SimpleNamespace(num_envs=1, device='cpu', scene={'robot': robot, 'feet_ground_contact': sensor},
+            sim=SimpleNamespace(mj_model=SimpleNamespace(body_mass=torch.tensor([35.]))),
+            action_manager=SimpleNamespace(get_term=lambda name: action))
+        p = Proprioception(env)
+        env.command_manager = SimpleNamespace(get_term=lambda name: SimpleNamespace(task=c, proprio=p))
+        baseline = proprioception(env)
+        teacher = proprioception(env, privileged=True)
+        self.assertEqual(baseline.shape, (1, 326))
+        self.assertEqual(teacher.shape, (1, 487))
+        p.noisy['lin'].fill_(float('nan'))
+        p.history['lin'].fill_(12.)
+        p.ema_velocity.fill_(7.)
+        torch.testing.assert_close(proprioception(env), baseline)
+        self.assertFalse(torch.equal(proprioception(env, privileged=True), teacher))
+        c.root_vel_ref_w[:] = torch.tensor([[.2, 0., 0.]])
+        c.asset.data.root_lin_vel_w.zero_()
+        stalled = c.body_velocity_error().clone()
+        c.asset.data.root_lin_vel_w[:, 0] = .2
+        self.assertGreater(c.body_velocity_error().item(), stalled.item())
+
     def test_force_schedule_and_rewards_match_source(self):
         for magnitude in (10., 15., 25.):
             source, port = port_command(magnitude=magnitude, start_s=.04, end_s=.12)

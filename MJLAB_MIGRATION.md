@@ -32,7 +32,9 @@
 
 本次在本机已有 Python/Torch 环境中执行 CPU 测试，真实 mjlab 仿真和训练留给服务器执行。已通过源任务 37 项张量回归、移植 8 项 CPU 回归、Python 编译和 diff 检查。新增回归包含：10/15/25 N 源/目标方程与奖励对照、yaw 后世界方向恒力、双手同/反向合力、撤力速度衰减、腕部采样映射、四元数与状态桥接、4 个物理子步施力、动作延迟和部分 reset 的观测历史/参考时序隔离。
 
-默认 29 关节、6 个交互点时，policy / priv / priv_critic 的预期维数为 344 / 472 / 3。joint history 保留原实现的绝对关节角减 motor offset，包含最后两个物理步的平均值；默认姿态另有独立观测。
+默认 29 关节、6 个交互点时，policy / priv / priv_critic 的预期维数为 326 / 487 / 3。学生 policy 不含实际根部线速度和线速度历史；这两项只在 priv 中供教师/critic 使用，速度奖励继续读取真实仿真速度。模型保存 `settle_schema=2`，加载时拒绝旧 schema=1 及 Isaac checkpoint，必须从新教师开始训练。
+
+joint history 保留原实现的绝对关节角减 motor offset，包含最后两个物理步的平均值；默认姿态另有独立观测。
 
 以下差异需要在服务器验收，不应视作 PhysX 数值等价：
 

@@ -47,6 +47,7 @@ def main():
     from gentle_mjlab.env_cfg import make_env_cfg
     from gentle_mjlab.learning import SettleRunner, runner_config
     from gentle_mjlab.task import SOURCE_CONFIG
+    from gentle_mjlab.observations import SETTLE_SCHEMA
 
     torch.set_num_threads(4)
     cfg = make_env_cfg(args.num_envs, args.seed, args.phase != "train",
@@ -64,8 +65,8 @@ def main():
         runner = SettleRunner(env, agent, str(log_dir), args.device)
         if args.checkpoint:
             checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
-            if checkpoint.get("settle_schema") != 1:
-                raise ValueError("Expected a SETTLE mjlab checkpoint (Isaac checkpoints are incompatible)")
+            if checkpoint.get("settle_schema") != SETTLE_SCHEMA:
+                raise ValueError("Expected SETTLE schema 2 without student root velocity; retrain from teacher. Old mjlab/Isaac checkpoints are incompatible.")
             if checkpoint["joint_names"] != list(env.unwrapped.scene["robot"].joint_names):
                 raise ValueError("Checkpoint joint order differs from this model")
             previous = checkpoint["settle_phase"]

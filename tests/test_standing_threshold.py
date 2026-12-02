@@ -149,6 +149,9 @@ class ThresholdFollowingTests(unittest.TestCase):
         self.assertNotIn('yield_command', config['observation']['policy'])
         self.assertIn('yield_command', config['observation']['priv'])
         self.assertIn('force_priv', config['observation']['priv'])
+        for name in ('root_linvel_b', 'root_linvel_history'):
+            self.assertNotIn(name, config['observation']['policy'])
+            self.assertIn(name, config['observation']['priv'])
         self.assertEqual(config['command']['safe_force_range'], [5., 15.])
         self.assertIn('heading_command', config['observation']['policy'])
         self.assertEqual(c.force_priv().shape[-1], 4 * 6 * 3 + 9)

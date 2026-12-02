@@ -121,6 +121,9 @@ def make_env_policy(cfg: DictConfig):
         dist.broadcast_object_list(state_list, src=0)
         state_dict = state_list[0] or {}
     aa.print("load checkpoint done")
+
+    from active_adaptation.utils.observation_contract import validate_settle_checkpoint
+    validate_settle_checkpoint(cfg.task, state_dict)
     
     policy_in_keys = cfg.algo.get("in_keys", ["policy", "priv"])
 

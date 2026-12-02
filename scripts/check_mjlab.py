@@ -28,6 +28,8 @@ def main():
         assert env.scene["feet_ground_contact"].data.force_history.shape == (2, 2, 4, 3)
         for value in obs.values():
             assert value.shape[0] == 2 and torch.isfinite(value).all()
+        assert obs['policy'].shape == (2, 326)
+        assert obs['priv'].shape == (2, 487)
         print(json.dumps({"observations": {k: list(v.shape) for k, v in obs.items()},
             "joint_names": list(robot.joint_names),
             "force_bodies": [robot.body_names[i] for i in c.force_apply_idx_asset.tolist()],

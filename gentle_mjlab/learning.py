@@ -10,6 +10,8 @@ from rsl_rl.models import MLPModel
 from rsl_rl.modules import EmpiricalNormalization, MLP
 from mjlab.rl import MjlabOnPolicyRunner, RslRlOnPolicyRunnerCfg
 
+from .observations import SETTLE_SCHEMA
+
 
 class SettleActor(MLPModel):
     def __init__(self, obs, obs_groups, obs_set, output_dim, phase="train", **kwargs):
@@ -109,9 +111,15 @@ class SettlePPO(PPO):
         state = super().save()
         state["estimator_optimizer_state_dict"] = self.estimator_optimizer.state_dict()
         state["settle_phase"] = self._raw_actor.phase
+        state["settle_schema"] = SETTLE_SCHEMA
         return state
 
     def load(self, loaded_dict, load_cfg=None, strict=True):
+        if loaded_dict.get("settle_schema") != SETTLE_SCHEMA:
+            raise ValueError(
+                "Expected SETTLE schema 2 (student without root linear velocity). "
+                "Schema 1/Isaac checkpoints are incompatible; retrain teacher -> adapt -> finetune."
+            )
         result = super().load(loaded_dict, load_cfg, strict)
         if load_cfg is None or load_cfg.get("optimizer", False):
             if "estimator_optimizer_state_dict" in loaded_dict:
@@ -146,6 +154,6 @@ class SettleRunner(MjlabOnPolicyRunner):
         model = self.alg.save()
         model.update(iter=self.current_learning_iteration,
                      infos={**(infos or {}), "env_state": {"common_step_counter": self.env.unwrapped.common_step_counter}},
-                     settle_schema=1, joint_names=list(self.env.unwrapped.scene["robot"].joint_names),
+                     settle_schema=SETTLE_SCHEMA, joint_names=list(self.env.unwrapped.scene["robot"].joint_names),
                      curriculum_steps=self.env.unwrapped.command_manager.get_term("settle").cfg.curriculum_steps)
         torch.save(model, path)
