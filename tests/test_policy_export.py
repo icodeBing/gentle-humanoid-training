@@ -48,14 +48,14 @@ def fixture(phase):
                              adapt_module=encoder('policy', 'priv_pred'),
                              encoder_priv=Seq(encoder('priv', 'priv_feature')),
                              actor_student=actor('priv_pred'), actor_teacher=actor('priv_feature'))
-    raw = TensorDict({'policy': torch.randn(1, 344), 'priv': torch.randn(1, 472)}, [1])
+    raw = TensorDict({'policy': torch.randn(1, 326), 'priv': torch.randn(1, 487)}, [1])
     with torch.no_grad():
         policy.adapt_module(raw)
         policy.encoder_priv(raw)
         policy.actor_student(raw)
         policy.actor_teacher(raw)
-    norm = SimpleNamespace(loc={'policy': torch.randn(344), 'priv': torch.randn(472)},
-                           scale={'policy': torch.rand(344) + .2, 'priv': torch.rand(472) + .2})
+    norm = SimpleNamespace(loc={'policy': torch.randn(326), 'priv': torch.randn(487)},
+                           scale={'policy': torch.rand(326) + .2, 'priv': torch.rand(487) + .2})
     return policy, norm
 
 
@@ -81,7 +81,7 @@ class PolicyExportTests(unittest.TestCase):
                                 data=SimpleNamespace(default_joint_pos=torch.zeros(1, 29)))
         action = SimpleNamespace(joint_names=asset.joint_names, action_scaling=torch.ones(29))
         env = SimpleNamespace(
-            observation_spec=Composite(policy=Unbounded(shape=(1, 344)), priv=Unbounded(shape=(1, 472)), shape=(1,)),
+            observation_spec=Composite(policy=Unbounded(shape=(1, 326)), priv=Unbounded(shape=(1, 487)), shape=(1,)),
             base_env=SimpleNamespace(scene={'robot': asset}, action_manager=action),
             close=lambda: closed.append('env'),
         )
@@ -142,7 +142,7 @@ class PolicyExportTests(unittest.TestCase):
                 with patch.object(torch.onnx, 'dynamo_export', create=True, side_effect=AssertionError('unexpected dynamo path')):
                     result = export.export_onnx(module, values, str(path), {'sentinel': 42})
                 self.assertEqual(result['out_keys'], ['action'])
-                self.assertEqual(result['in_shapes'][0], [1, 344])
+                self.assertEqual(result['in_shapes'][0], [1, 326])
                 self.assertEqual(result['verification']['cases'], 4)
                 self.assertEqual(result['sentinel'], 42)
                 self.assertTrue(path.is_file())
@@ -164,7 +164,7 @@ class PolicyExportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'policy.onnx'
             with patch.object(ort, 'InferenceSession', WrongSession), self.assertRaises(AssertionError):
-                export.export_onnx(module, (torch.randn(1, 344),), str(path))
+                export.export_onnx(module, (torch.randn(1, 326),), str(path))
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
 

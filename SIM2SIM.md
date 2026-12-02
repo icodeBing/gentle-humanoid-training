@@ -110,17 +110,17 @@ GUI跌倒后自动暂停，按R重新开始；headless仍按跌倒终止。
 ## 模型与部署接口
 
 导出目录必须包含 `policy.onnx` 与同次导出的 `policy.json`；TorchScript `policy.pt` 可留作交叉验证。
-当前 profile 接受 Isaac threshold-following SETTLE v3 的学生输入 `[batch,344]` 与动作 `[batch,29]`。
+当前 profile 按导出 `policy.json` 的精确观测顺序区分两种学生输入：旧版 `[batch,344]`（含根速度），新版 `[batch,326]`（不含根速度）；动作均为 `[batch,29]`。新模型必须由新的 teacher → adapt → finetune 训练得到，不能修改旧模型的 metadata 冒充新模型。
 教师需要特权输入，当前单机器人入口会拒绝它。其他观测顺序、缺失关节或不一致的维数也会报错。
 
 - ONNX 内部包含归一化；输入必须是原始观测，不能重复归一化。
 - 观测和动作分别按 `joint_names`、`action_joint_names` 映射，不假设 MJCF 的深度优先顺序等于 Isaac 顺序。
-- 观测由 safe、相对回合初始朝向的 cos/sin、默认关节角、默认重力、世界速度 EMA 转身体坐标、
-  线速度/角速度/重力历史、绝对关节角历史和过去3次裁剪后的原始动作拼接。
+- 新版观测由 safe、相对回合初始朝向的 cos/sin、默认关节角、默认重力、角速度/重力历史、绝对关节角历史和过去3次裁剪后的原始动作拼接。
+  旧版另有世界速度 EMA 转身体坐标和线速度历史。新版不会更新或读取这些速度特征；MuJoCo 真实根速度仍用于日志和跟踪评估。
 - joint history 是最后两个物理子步关节角的均值，再抽取 `[0,1,2,3,4,8]`。
   没有减去默认关节角；独立 motor offset 取0。
 - 已核对 Isaac Lab 2.2 数据接口：`root_lin_vel_w/b` 是根部刚体 **COM** 的速度；
-  与 `root_pos_w` 的 link origin 不同。部署端显式计算这一 COM 速度。
+  与 `root_pos_w` 的 link origin 不同。旧版策略输入显式计算这一 COM 速度；新版只把它用于仿真评估，不送入策略。
 - 首次推理输入全零，对齐原 `Env._reset()` 返回零观测的行为；后续按实际状态构造。
 - 输出是动作均值。按源实现裁剪到 `[-10,10]`、保存动作历史、应用子步延迟和 alpha 滤波，
   再按每关节 scale 生成默认角偏移。MuJoCo position actuator 使用相同 kp/kd、armature 和力矩限制。

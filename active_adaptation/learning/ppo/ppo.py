@@ -552,6 +552,8 @@ class PPOPolicy(TensorDictModuleBase):
                 else:
                     m.load_state_dict(state_dict.get(n, {}), strict=strict)
             except Exception as e:
+                if strict:
+                    raise RuntimeError(f"Failed to load {n}; checkpoint/network layouts must match") from e
                 warnings.warn(f"Failed to load {n}: {e}")
 
         last_phase = state_dict.get("last_phase", "train")

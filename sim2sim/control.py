@@ -5,12 +5,13 @@ import numpy as np
 TERMS = ('command', 'heading_command', 'target_joint_pos_obs', 'target_projected_gravity_b',
          'root_linvel_b', 'root_linvel_history', 'root_ang_vel_history',
          'projected_gravity_history', 'joint_pos_history', 'prev_actions')
+SENSORLESS_TERMS = tuple(k for k in TERMS if k not in ('root_linvel_b', 'root_linvel_history'))
 
 
 class Proprioception:
     def __init__(self, meta, initial_q, initial_rotation, noise=False, seed=0):
         self.terms = meta['observation_terms']
-        if tuple(self.terms) != TERMS:
+        if tuple(self.terms) not in (TERMS, SENSORLESS_TERMS):
             raise ValueError('Unsupported observation schema/order; expected Isaac threshold SETTLE v3. Matching dimension alone is insufficient.')
         self.default = np.asarray(meta['default_joint_pos'], dtype=np.float64)
         self.heading_reference = initial_rotation[:2, 0].copy()
@@ -22,21 +23,27 @@ class Proprioception:
                    'projected_gravity_history': initial_rotation.T @ [0., 0., -1.],
                    'joint_pos_history': initial_q}
         for name, value in initial.items():
+            if name not in self.terms:
+                continue
             steps = self.terms[name]['history_steps']
             self.history[name] = np.tile(value, (max(steps) + 1, 1)).astype(float)
         self.joint_samples = np.tile(initial_q, (2, 1)).astype(float)
 
     def post_physics(self, q, velocity_world, substep):
-        alpha = float(self.terms['root_linvel_b'].get('ema', 1.))
-        self.ema_world = (1 - alpha) * self.ema_world + alpha * np.asarray(velocity_world)
+        if 'root_linvel_b' in self.terms:
+            alpha = float(self.terms['root_linvel_b'].get('ema', 1.))
+            self.ema_world = (1 - alpha) * self.ema_world + alpha * np.asarray(velocity_world)
         self.joint_samples[substep % 2] = q
 
     def update(self, rotation, velocity_world, angular_world):
-        values = {'root_linvel_history': rotation.T @ velocity_world,
-                  'root_ang_vel_history': rotation.T @ angular_world,
+        values = {'root_ang_vel_history': rotation.T @ angular_world,
                   'projected_gravity_history': rotation.T @ [0., 0., -1.],
                   'joint_pos_history': self.joint_samples.mean(axis=0)}
+        if 'root_linvel_history' in self.history:
+            values['root_linvel_history'] = rotation.T @ velocity_world
         for name, value in values.items():
+            if name not in self.history:
+                continue
             if self.noise:
                 value = value + np.clip(self.rng.standard_normal(value.shape), -3, 3) * self.terms[name].get('noise_std', 0.)
                 if name == 'projected_gravity_history':
@@ -51,8 +58,9 @@ class Proprioception:
         angle = np.arctan2(current[0] * ref[1] - current[1] * ref[0], np.dot(current, ref))
         values = {'command': np.array([safe]), 'heading_command': np.array([np.cos(angle), np.sin(angle)]),
                   'target_joint_pos_obs': self.default, 'target_projected_gravity_b': np.array([0., 0., -1.]),
-                  'root_linvel_b': rotation.T @ self.ema_world,
                   'prev_actions': actions[:self.terms['prev_actions']['steps']].ravel()}
+        if 'root_linvel_b' in self.terms:
+            values['root_linvel_b'] = rotation.T @ self.ema_world
         for key, history in self.history.items():
             values[key] = history[self.terms[key]['history_steps']].ravel()
         return np.concatenate([values[key] for key in self.terms]).astype(np.float32)[None]

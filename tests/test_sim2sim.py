@@ -62,6 +62,24 @@ class ControlTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'schema'):
             Proprioception(self.meta, np.zeros(29), np.eye(3))
 
+    def test_326_dim_student_never_reads_root_linear_velocity(self):
+        for key in ('root_linvel_b', 'root_linvel_history'):
+            self.meta['observation_terms'].pop(key)
+        first = Proprioception(self.meta, np.ones(29), np.eye(3))
+        second = Proprioception(self.meta, np.ones(29), np.eye(3))
+        for step in range(10):
+            # None is deliberate: the new deployment observation can be built
+            # without measuring or estimating any root linear velocity.
+            first.post_physics(np.ones(29), None, step)
+            second.post_physics(np.ones(29), [100., -200., 300.], step)
+            first.update(np.eye(3), None, np.zeros(3))
+            second.update(np.eye(3), np.full(3, np.nan), np.zeros(3))
+        a = first.observation(np.eye(3), np.zeros((3, 29)), 15.)
+        b = second.observation(np.eye(3), np.zeros((3, 29)), 15.)
+        self.assertEqual(a.shape, (1, 326))
+        np.testing.assert_array_equal(a, b)
+        self.assertNotIn('root_linvel_history', first.history)
+
     def test_constant_force_keys_and_target_binding(self):
         force = ConstantForce(['left_hand_mimic', 'right_hand_mimic'])
         self.assertFalse(force.active)
