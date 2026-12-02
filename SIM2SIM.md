@@ -107,6 +107,28 @@ GUI跌倒后自动暂停，按R重新开始；headless仍按跌倒终止。
 `motion.csv` 新增 `constant_active`、`constant_body` 和 `constant_fx/fy/fz`，
 `fx/fy/fz` 合力包含交互恒力。恒力保持不是力控制器性能证明，它是施加给机器人的测试输入。
 
+## 根部轨迹与移动距离
+
+GUI和录制视频默认在地面画出pelvis link origin的水平投影轨迹：
+青色线为路径，黄色球为本次重置后的起点，粉色球为当前位置。
+轨迹固定在世界坐标中，不会随跟随相机移动。
+
+窗口右下角显示：
+
+- `Displacement`：距起点的水平直线距离，单位m。
+- `Path length`：每个20ms控制步的水平位移长度累加，单位m。
+- `dX / dY`：相对起点沿世界x/y方向的带符号位移。
+
+**R会同时清空路径、起点和所有距离读数**，从重置后的站姿重新累计。
+暂停不增加距离。所有读数从启动或最近一次R开始计算，包括无外力时的漂移和撤力后的移动；
+不会在每次F开关时自动重计。因此可以按R、站稳、再施力来比较不同实验。
+这些距离描述仿真root位置，不是仅靠步数估计的路程，也不能单凭它判断脚滑。
+累计路程按原始控制步测量；显示路径约每1cm取点，长时间运行时逐渐简化，保留起点和当前点，
+避免耗尽渲染几何数量。简化仅影响显示，不改变距离统计。
+
+`motion.csv`新增 `root_dx`、`root_dy`、`root_displacement_m`、`root_path_length_m`；
+`summary.json`记录最后一回合的 `last_episode_displacement_m` 和 `last_episode_path_length_m`。
+
 ## 模型与部署接口
 
 导出目录必须包含 `policy.onnx` 与同次导出的 `policy.json`；TorchScript `policy.pt` 可留作交叉验证。

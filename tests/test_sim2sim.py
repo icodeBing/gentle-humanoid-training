@@ -11,8 +11,9 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from sim2sim.build_asset import build_asset, DEFAULT_CONFIG, DEFAULT_USD, resolve
 from sim2sim.control import ActionProcessor, Proprioception, envelope
-from sim2sim.runtime import Simulation, Load
+from sim2sim.runtime import Simulation, Load, draw_trajectory
 from sim2sim.interaction import ConstantForce
+from sim2sim.trajectory import RootTrajectory
 
 
 def metadata():
@@ -27,6 +28,23 @@ def metadata():
 
 
 class ControlTests(unittest.TestCase):
+    def test_returning_to_origin_preserves_walked_distance(self):
+        trail = RootTrajectory([0, 0, .78], max_points=5, spacing=.1)
+        for xy in [[1, 0], [1, 1], [0, 1], [0, 0]]:
+            trail.update([*xy, .9])
+        self.assertAlmostEqual(trail.displacement, 0.)
+        self.assertAlmostEqual(trail.path_length, 4.)
+        for x in range(1, 101):
+            trail.update([x, 0, .78])
+        self.assertLessEqual(len(trail.points), 5)
+        self.assertAlmostEqual(trail.path_length, 104.)
+        np.testing.assert_array_equal(trail.display_points()[0], [0, 0])
+        np.testing.assert_array_equal(trail.display_points()[-1], [100, 0])
+        # A long trail fits within the available visualization geometry.
+        scene = mujoco.MjvScene(mujoco.MjModel.from_xml_string('<mujoco/>'), maxgeom=4)
+        draw_trajectory(scene, trail)
+        self.assertLessEqual(scene.ngeom, 4)
+
     def setUp(self):
         self.meta = metadata()
         self.cfg = yaml.safe_load(DEFAULT_CONFIG.read_text())
@@ -232,6 +250,7 @@ class RealPolicyTests(unittest.TestCase):
         for _ in range(10):
             sim.step(load)
         self.assertGreater(sim.data.time, 0)
+        self.assertGreater(sim.trajectory.path_length, 0)
         self.assertGreater(np.linalg.norm(sim.action.buffer), 0)
         sim.reset()
         self.assertEqual((model_id, data_id), (id(sim.model), id(sim.data)))
@@ -242,6 +261,9 @@ class RealPolicyTests(unittest.TestCase):
         np.testing.assert_array_equal(sim.obs.ema_world, 0)
         np.testing.assert_array_equal(sim.data.xfrc_applied, 0)
         np.testing.assert_allclose(sim.q, sim.meta['default_joint_pos'])
+        self.assertEqual(sim.trajectory.displacement, 0)
+        self.assertEqual(sim.trajectory.path_length, 0)
+        self.assertEqual(len(sim.trajectory.points), 1)
 
     def test_real_policy_stands_without_gpu(self):
         sim=Simulation(os.environ['SETTLE_EXPORT_DIR'])

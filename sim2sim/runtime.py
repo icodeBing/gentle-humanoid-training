@@ -17,6 +17,7 @@ import yaml
 from .build_asset import build_asset, DEFAULT_CONFIG
 from .control import ActionProcessor, Proprioception, envelope
 from .interaction import ConstantForce
+from .trajectory import RootTrajectory
 
 
 class Simulation:
@@ -85,6 +86,7 @@ class Simulation:
         self.data.qpos[self.qids] = self.meta['default_joint_pos']
         self.data.ctrl[self.aids] = self.meta['default_joint_pos']
         mujoco.mj_forward(self.model, self.data)
+        self.trajectory = RootTrajectory(self.data.xpos[self.root])
         self.action = ActionProcessor(self.meta, self.cfg, self.decimation, self.seed,
                                       self.randomize_action, self.fixed_delay)
         self.obs = Proprioception(self.meta, self.q, self.rotation, self.noise, self.seed)
@@ -187,9 +189,12 @@ class Simulation:
             raise RuntimeError('Non-finite physics or observation; aborting')
         gravity = self.rotation.T @ [0., 0., -1.]
         root_pos = self.data.xpos[self.root].copy()
+        self.trajectory.update(root_pos)
         fallen = bool(root_pos[2] < .5 or np.linalg.norm(gravity[:2]) > .8)
         foot, slip = self.foot_contact()
         row = dict(time=float(self.data.time), x=root_pos[0], y=root_pos[1], z=root_pos[2],
+                   root_dx=self.trajectory.delta[0], root_dy=self.trajectory.delta[1],
+                   root_displacement_m=self.trajectory.displacement, root_path_length_m=self.trajectory.path_length,
                    vx=linear[0], vy=linear[1], vz=linear[2], yaw=np.arctan2(self.rotation[1, 0], self.rotation[0, 0]),
                    tilt=float(np.arccos(np.clip(self.rotation[2, 2], -1, 1))),
                    fx=total[0], fy=total[1], fz=total[2], safe=self.safe,
@@ -403,6 +408,7 @@ def main(argv=None):
                     with viewer.lock():
                         viewer.user_scn.ngeom = 0
                         draw_forces(viewer.user_scn, sim, load)
+                        draw_trajectory(viewer.user_scn, sim.trajectory)
                     update_overlay(viewer, sim, paused)
                     viewer.sync()
                     next_deadline += sim.control_dt
@@ -413,6 +419,7 @@ def main(argv=None):
                     camera.distance, camera.azimuth, camera.elevation = 2.7, 135, -18
                     renderer.update_scene(sim.data, camera=camera)
                     draw_forces(renderer.scene, sim, load)
+                    draw_trajectory(renderer.scene, sim.trajectory)
                     writer.append_data(renderer.render())
                 if row['fallen'] and not args.allow_fall:
                     if viewer:
@@ -433,6 +440,8 @@ def main(argv=None):
         raise RuntimeError('No simulation steps completed')
     inference = np.asarray(sim.inference_times) * 1000
     summary = dict(completed_duration=len(rows) * sim.control_dt, last_episode_time=rows[-1]['time'], requested_duration=args.duration,
+                   last_episode_displacement_m=sim.trajectory.displacement,
+                   last_episode_path_length_m=sim.trajectory.path_length,
                    elapsed_simulation=len(rows) * sim.control_dt, episodes=episode + 1,
                    fallen=any(r['fallen'] for r in rows), min_root_height=min(r['z'] for r in rows),
                    max_tilt_rad=max(r['tilt'] for r in rows), wall_seconds=elapsed,
@@ -489,7 +498,35 @@ def update_overlay(viewer, sim, paused):
             'Mouse spring (constant OFF): Ctrl+right-drag | +Shift: other plane | Ctrl+left-drag: torque')
     if cf.message:
         text += '\n' + cf.message
-    viewer.set_texts((None, None, status + ' | Space: pause | R: reset | Q: quit', text))
+    trail = sim.trajectory
+    distances = (f'Displacement: {trail.displacement:.3f} m\n'
+                 f'Path length: {trail.path_length:.3f} m\n'
+                 f'dX: {trail.delta[0]:+.3f} m | dY: {trail.delta[1]:+.3f} m\n'
+                 'Since R/reset | horizontal pelvis path\nCyan: trail | Yellow: start | Magenta: current')
+    viewer.set_texts([(None, None, status + ' | Space: pause | R: reset | Q: quit', text),
+                     (None, mujoco.mjtGridPos.mjGRID_BOTTOMRIGHT, distances, '')])
+
+
+def draw_trajectory(scene, trajectory):
+    """Draw on the ground, leaving model and force geometry untouched."""
+    points = trajectory.display_points()
+    for a, b in zip(points[:-1], points[1:]):
+        if scene.ngeom >= scene.maxgeom:
+            break
+        if np.linalg.norm(b - a) < 1e-8:
+            continue
+        geom = scene.geoms[scene.ngeom]
+        mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, np.zeros(3), np.zeros(3),
+                           np.eye(3).ravel(), np.array([.05, .9, 1., 1.]))
+        mujoco.mjv_connector(geom, mujoco.mjtGeom.mjGEOM_CAPSULE, .006, np.r_[a, .015], np.r_[b, .015])
+        scene.ngeom += 1
+    for xy, color in [(trajectory.origin, [1., .85, .05, 1.]),
+                      (trajectory.current, [1., .15, .7, 1.])]:
+        if scene.ngeom >= scene.maxgeom:
+            break
+        mujoco.mjv_initGeom(scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE,
+                           np.array([.025] * 3), np.r_[xy, .025], np.eye(3).ravel(), np.array(color))
+        scene.ngeom += 1
 
 
 def draw_forces(scene, sim, load):
