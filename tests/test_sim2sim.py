@@ -1,0 +1,146 @@
+"""CPU deployment contract, USD asset parity and optional real-policy tests."""
+import json
+import os
+from pathlib import Path
+import sys
+import unittest
+
+import mujoco
+import numpy as np
+import yaml
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from sim2sim.build_asset import build_asset, DEFAULT_CONFIG, DEFAULT_USD, resolve
+from sim2sim.control import ActionProcessor, Proprioception, envelope
+from sim2sim.runtime import Simulation, Load
+
+
+def metadata():
+    terms = {'command': {}, 'heading_command': {}, 'target_joint_pos_obs': {},
+             'target_projected_gravity_b': {}, 'root_linvel_b': {'ema': .2}}
+    for key in ['root_linvel_history', 'root_ang_vel_history', 'projected_gravity_history', 'joint_pos_history']:
+        terms[key] = {'history_steps': [0, 1, 2, 3, 4, 8] if key == 'joint_pos_history' else [0, 1, 2, 3, 4], 'noise_std': 0.}
+    terms['prev_actions'] = {'steps': 3}
+    return dict(observation_terms=terms, default_joint_pos=list(np.arange(29) * .01),
+                resolved_action_scaling=[.5]*29, joint_names=[f'j{i}' for i in range(29)],
+                action_joint_names=[f'j{i}' for i in reversed(range(29))])
+
+
+class ControlTests(unittest.TestCase):
+    def setUp(self):
+        self.meta = metadata()
+        self.cfg = yaml.safe_load(DEFAULT_CONFIG.read_text())
+
+    def test_action_joint_mapping_and_substep_delay(self):
+        action = ActionProcessor(self.meta, self.cfg, 4, delay=2)
+        raw = np.linspace(-1, 1, 29)
+        action.begin(raw)
+        np.testing.assert_array_equal(action.target(0), self.meta['default_joint_pos'])
+        np.testing.assert_array_equal(action.target(1), self.meta['default_joint_pos'])
+        expected = np.array(self.meta['default_joint_pos']) + .9 * .5 * raw[::-1]
+        np.testing.assert_allclose(action.target(2), expected)
+        np.testing.assert_allclose(action.buffer[0], raw)
+        np.testing.assert_allclose(action.target(3), np.array(self.meta['default_joint_pos']) + .99 * .5 * raw[::-1])
+
+    def test_344_dim_history_heading_and_ema(self):
+        obs = Proprioception(self.meta, np.ones(29), np.eye(3))
+        for s in range(4):
+            obs.post_physics(np.full(29, s), [1, 0, 0], s)
+        rotation = np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1.]])
+        obs.update(rotation, np.array([1., 0, 0]), np.zeros(3))
+        out = obs.observation(rotation, np.zeros((3, 29)), 15.)
+        self.assertEqual(out.shape, (1, 344))
+        np.testing.assert_allclose(out[0, :3], [15, 0, -1], atol=1e-7)
+        # 1+2+29+3 -> root linear EMA: rotate world-x to negative body-y.
+        np.testing.assert_allclose(out[0, 35:38], [0, -(1-.8**4), 0])
+        np.testing.assert_allclose(obs.history['joint_pos_history'][0], 2.5)
+        np.testing.assert_allclose(obs.history['joint_pos_history'][1], 1.)
+        self.assertEqual(out.dtype, np.float32)
+
+    def test_wrong_term_order_is_rejected(self):
+        self.meta['observation_terms'] = dict(reversed(list(self.meta['observation_terms'].items())))
+        with self.assertRaisesRegex(ValueError, 'schema'):
+            Proprioception(self.meta, np.zeros(29), np.eye(3))
+
+    def test_force_envelope_release_and_per_body_semantics(self):
+        expected = {0:0,3:0,3.5:.5,4:1,10:1,11.5:.5,12:0,13:0}
+        for t, value in expected.items():
+            self.assertAlmostEqual(envelope(t,3,12,1), value)
+        stub = type('Sim', (), {'interaction_bodies':['left_hand_mimic','right_hand_mimic'],
+                               'rotation':np.eye(3), 'root':0})()
+        # Stable loading doesn't need the spring-anchor setup to evaluate forces.
+        load = Load.__new__(Load)
+        load.mode,load.bodies,load.magnitude='stable',stub.interaction_bodies,10.
+        load.direction=np.array([0.,1.,0.]);load.start,load.end,load.ramp=3,12,1
+        force=load.forces(stub,5)
+        np.testing.assert_allclose(sum(force.values()),[0,20,0])
+        self.assertEqual(load.forces(stub,13),{})
+
+
+class AssetTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.xml = build_asset()
+        cls.model = mujoco.MjModel.from_xml_path(str(cls.xml))
+
+    def test_inertias_and_collision_match_training_usd(self):
+        from pxr import Usd, UsdPhysics
+        stage = Usd.Stage.Open(str(DEFAULT_USD))
+        bodies=[p for p in stage.Traverse() if p.HasAPI(UsdPhysics.RigidBodyAPI)]
+        self.assertEqual(self.model.nu,29)
+        self.assertEqual(self.model.nbody,34)
+        for prim in bodies:
+            api=UsdPhysics.MassAPI(prim)
+            b=self.model.body(prim.GetName())
+            self.assertAlmostEqual(b.mass[0],api.GetMassAttr().Get(),places=6)
+            diag=api.GetDiagonalInertiaAttr().Get()
+            if diag and min(diag)>0:
+                np.testing.assert_allclose(b.inertia,diag,rtol=1e-7)
+        spheres=[g for g in range(self.model.ngeom) if self.model.geom_type[g]==mujoco.mjtGeom.mjGEOM_SPHERE and self.model.geom_contype[g]]
+        self.assertEqual(len(spheres),8)
+        for g in spheres:
+            self.assertAlmostEqual(self.model.geom_size[g,0],.005,places=7)
+
+    def test_source_actuator_gains_and_free_joint_com_velocity(self):
+        cfg=yaml.safe_load(DEFAULT_CONFIG.read_text())
+        for a in range(self.model.nu):
+            name=self.model.actuator(a).name
+            self.assertAlmostEqual(self.model.actuator_gainprm[a,0],resolve(cfg['stiffness'],name))
+            self.assertAlmostEqual(self.model.actuator_biasprm[a,2],-resolve(cfg['damping'],name))
+        data=mujoco.MjData(self.model)
+        data.qpos[:7]=[0,0,.78,1,0,0,0]
+        data.qvel[:6]=[1,2,3,0,0,2]
+        mujoco.mj_forward(self.model,data)
+        b=self.model.body('pelvis').id
+        velocity=np.zeros(6)
+        mujoco.mj_objectVelocity(self.model,data,mujoco.mjtObj.mjOBJ_BODY,b,velocity,0)
+        expected=data.qvel[:3]+np.cross([0,0,2],data.xipos[b]-data.xpos[b])
+        np.testing.assert_allclose(velocity[3:],expected,atol=1e-12)
+
+    def test_rest_kinematics_and_fixed_hand_points(self):
+        from pxr import Usd, UsdGeom, UsdPhysics
+        stage = Usd.Stage.Open(str(DEFAULT_USD))
+        cache = UsdGeom.XformCache()
+        data = mujoco.MjData(self.model)
+        data.qpos[:7] = [0, 0, 0, 1, 0, 0, 0]
+        mujoco.mj_forward(self.model, data)
+        for prim in stage.Traverse():
+            if prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                rest = np.array(cache.GetLocalToWorldTransform(prim).ExtractTranslation())
+                # The author's fixed hand joint frames differ from the USD
+                # initial prim transform by 0.023mm. Honor the joint frames.
+                np.testing.assert_allclose(data.xpos[self.model.body(prim.GetName()).id], rest, atol=3e-5, rtol=0)
+
+
+@unittest.skipUnless(os.environ.get('SETTLE_EXPORT_DIR'), 'Set SETTLE_EXPORT_DIR for actual ONNX closed-loop verification')
+class RealPolicyTests(unittest.TestCase):
+    def test_real_policy_stands_without_gpu(self):
+        sim=Simulation(os.environ['SETTLE_EXPORT_DIR'])
+        load=Load(sim,'off',['left_hand_mimic'],0,[1,0,0],3,12,1,100,.2)
+        rows=[sim.step(load) for _ in range(250)]
+        self.assertFalse(any(r['fallen'] for r in rows))
+        self.assertLess(np.mean([np.hypot(r['vx'],r['vy']) for r in rows[-50:]]),.05)
+        self.assertLess(np.mean(sim.inference_times),.02)
+
+
+if __name__=='__main__':
+    unittest.main()

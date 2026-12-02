@@ -168,3 +168,18 @@ dynamics. `spring` and equivalent `load` modes are also available. These support
 force/position/torque logs. Use `--experiment none` for an unloaded reference. Full
 commands and interpretation are in
 [单策略上肢柔顺实验说明](docs/interaction_experiments_zh.md).
+
+### Local MuJoCo sim2sim (Isaac SETTLE students)
+
+Use a separate CPU environment; no Isaac/CUDA/PyTorch runtime is required:
+
+```bash
+bash scripts/setup_sim2sim.sh
+bash scripts/run_sim2sim.sh --export-dir /path/to/G1SETTLE-export
+```
+
+The runner reconstructs the robot from the checked-in training USD, maps joints
+by exported names, and reproduces the SETTLE observation histories and action
+processing. GUI, headless, video, fixed-force and spring tests are available.
+See [SIM2SIM.md](SIM2SIM.md) for commands, verified results, physical differences,
+and the compatibility requirements for future mjlab models.
