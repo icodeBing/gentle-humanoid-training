@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from types import SimpleNamespace
 
 import mujoco
 import numpy as np
@@ -48,6 +49,15 @@ class ControlTests(unittest.TestCase):
     def setUp(self):
         self.meta = metadata()
         self.cfg = yaml.safe_load(DEFAULT_CONFIG.read_text())
+
+    def test_exported_point_selects_link_or_legacy_com_velocity(self):
+        sim = SimpleNamespace(rotation=np.eye(3),root=0,
+            data=SimpleNamespace(qvel=np.array([1.,2.,3.,0.,0.,2.]),
+                                 xipos=np.array([[.2,0.,0.]]),xpos=np.zeros((1,3))))
+        sim.meta={'root_velocity_point':'link'}
+        np.testing.assert_allclose(Simulation.velocity(sim)[0],[1,2,3])
+        sim.meta={}
+        np.testing.assert_allclose(Simulation.velocity(sim)[0],[1,2.4,3])
 
     def test_action_joint_mapping_and_substep_delay(self):
         action = ActionProcessor(self.meta, self.cfg, 4, delay=2)

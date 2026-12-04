@@ -26,6 +26,7 @@ from active_adaptation.utils.torchrl import SyncDataCollector, TDTimeBuffer
 
 # local import
 from scripts.utils.helpers import make_env_policy, EpisodeStats, evaluate
+from active_adaptation.utils.training_progress import training_start, scheduled_progress
 from torchrl.envs.utils import set_exploration_type, ExplorationType
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -65,9 +66,13 @@ def main(cfg: DictConfig):
     total_frames = cfg.get("total_frames", -1) // aa.get_world_size()
     total_frames = total_frames // frames_per_batch * frames_per_batch
     total_iters = total_frames // frames_per_batch
+    if total_iters < 1:
+        raise ValueError("total_frames must contain at least one rollout batch")
+    start_state = training_start(policy.restored_training_state, cfg.resume, cfg.algo.phase, cfg.warm_start_progress)
+    training_state = dict(start_state)
     save_interval = cfg.get("save_interval", -1)
-    start_iter = cfg.get("start_iter", 0)
-    start_frame = start_iter * frames_per_batch
+    if cfg.get("start_iter", 0):
+        raise ValueError("start_iter did not restore training state; use resume=true with a new checkpoint")
 
     need_logging = aa.is_main_process()
     if need_logging:
@@ -115,6 +120,7 @@ def main(cfg: DictConfig):
             state_dict["env"] = env.state_dict()
             state_dict["cfg"] = cfg
             state_dict["vecnorm"] = vecnorm.state_dict()
+            state_dict["training_state"] = dict(training_state)
             torch.save(state_dict, ckpt_path)
             run.save(ckpt_path, policy="now", base_path=run.dir)
             logging.info(f"Saved checkpoint to {str(ckpt_path)}")
@@ -125,7 +131,9 @@ def main(cfg: DictConfig):
             return i > 0 and i % save_interval == 0
     
     rollout_policy = policy.get_rollout_policy("train")
-    env_frames = 0
+    env_frames = start_state["env_frames"]
+    policy.step_schedule(start_state["progress"], start_state["iterations_completed"])
+    env.step_schedule(start_state["progress"], start_state["iterations_completed"])
     carry = env.reset()
 
     assert env.training
@@ -139,6 +147,7 @@ def main(cfg: DictConfig):
     data_buf = TDTimeBuffer(N, T, device=policy.device)
 
     for i in progress:
+        global_iter = start_state["iterations_completed"] + i
         start = time.perf_counter()
 
         with torch.inference_mode(), set_exploration_type(ExplorationType.RANDOM):
@@ -167,18 +176,22 @@ def main(cfg: DictConfig):
             data = data_buf.td
 
         rollout_time = time.perf_counter() - start
-        training_start = time.perf_counter()
+        training_started_at = time.perf_counter()
 
         if hasattr(policy, "step_schedule"):
-            policy.step_schedule(i / total_iters, i)
+            policy.step_schedule(scheduled_progress(start_state, i, total_iters), global_iter)
         if hasattr(env, "step_schedule"):
-            env.step_schedule(i / total_iters, i)
+            env.step_schedule(scheduled_progress(start_state, i, total_iters), global_iter)
         
         train_carry = policy.train_op(data, vecnorm)
+        training_state.update(
+            iterations_completed=global_iter + 1,
+            env_frames=start_state["env_frames"] + (i + 1) * frames_per_batch * aa.get_world_size(),
+            progress=scheduled_progress(start_state, i + 1, total_iters), phase=cfg.algo.phase)
 
         if need_logging:
             info = {}
-            env_frames += data.numel()
+            env_frames = training_state["env_frames"]
             episode_stats.add(data)
 
             if i % log_interval == 0 and len(episode_stats):
@@ -193,14 +206,15 @@ def main(cfg: DictConfig):
             if diagnostics is not None:
                 info.update(diagnostics())
 
-            info["env_frames"] = env_frames * aa.get_world_size()
+            info["env_frames"] = env_frames
+            info["training/progress"] = training_state["progress"]
             info["rollout_fps"] = data.numel() / rollout_time * aa.get_world_size()
-            info["training_time"] = time.perf_counter() - training_start
+            info["training_time"] = time.perf_counter() - training_started_at
         
             if save_interval and save_interval > 0 and should_save(i):
-                save(policy, f"checkpoint_{i}")
+                save(policy, f"checkpoint_{global_iter + 1}")
 
-            run.log(info, step=i)
+            run.log(info, step=global_iter)
             print(OmegaConf.to_yaml({k: v for k, v in info.items() if isinstance(v, (float, int))}))
     
     if aa.is_main_process():
@@ -208,7 +222,7 @@ def main(cfg: DictConfig):
 
         policy_eval = policy.get_rollout_policy("eval")
         info, trajs, stats = evaluate(env, policy_eval, render=cfg.eval_render, seed=cfg.seed)
-        run.log(info, step = total_iters)
+        run.log(info, step = training_state["iterations_completed"])
 
         wandb.finish()
     exit(0)

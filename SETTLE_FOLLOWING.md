@@ -1,5 +1,81 @@
 # G1SETTLE：阈值下柔顺，阈值上全身跟随
 
+## 2026-12-04：速度取点、续训与受力点奖励
+
+新配置启用 `link_velocity_tracking: true`。Isaac Lab 2.2 的 `body_pos_w` 是连杆原点，
+`body_lin_vel_w` 却是质心速度；上肢位置参考和它的差分速度不能与质心速度混用。
+现在上肢速度奖励、根速度奖励/特权观测、评估使用对应连杆原点的速度；mjlab 采用同一约定。
+这不会把根速度重新加入学生输入，学生仍为326维、教师priv仍为487维。
+旧配置默认保留旧速度语义，避免改变旧checkpoint按保存配置回放的含义。
+
+保留原六点协调位置/速度奖励和身体跟随奖励，新增三个独立受力点项。
+设执行区间的身体坐标参考位移为 `d_ref=x_ref_b−nominal_b`，实际位移为
+`d=x_actual_b−nominal_b`，`e=norm(d−d_ref)`；只对启用施力点和仍有>5mm参考偏移的恢复点求平均：
+
+```
+active_point_position = mean_active(exp(-e / 0.02))                         # weight 3
+active_point_velocity = mean_active(exp(-norm(v_link-v_ref) / 0.15))       # weight 1
+z = e / max(norm(d_ref), 0.01)
+active_point_displacement_error = -mean_active(min(Huber(z), 4))           # weight 1
+Huber(z) = 0.5*z*z if z < 1 else z-0.5
+```
+
+最后一项在目标位移超过1cm时，使完全不让位产生约−0.5、同幅反向让位约−1.5、准确让位为0，
+不再被其他五个准确点稀释。它跟踪导纳参考，不直接把恒力大小作为学生输入。
+未施力且无恢复偏移的环境屏蔽新增三项；多点各自计算后平均，双手反向也不会被合力抵消掉上肢奖励。
+safe仍为5–15N，身体导纳和上肢Kp/Kd的公式不变；这次不通过放大参考让位量制造视觉效果。
+
+新增条件日志：`below_safe_point_error_m`、`below_safe_point_velocity_error_m_s`、
+`below_safe_displacement_gain`、`below_safe_reverse_fraction`、`focused_point_error_m`，
+均在 `settle/` 前缀下。条件分母为零时数值为0，需要同时看 `below_safe_point_samples` 和
+`below_safe_direction_samples`，不能把没有样本解释为通过。gain约1是跟上，约0是不让位，负数是反向。
+
+`force-*.csv` 新增 `hand_vel_link_*`、`hand_vel_com_*`、`hand_vel_fd_*` 和身体坐标下的
+`hand_displacement_b_*` / `hand_displacement_ref_b_*`。`hand_vel_actual_*` 明确使用本配置指定的速度点。
+`motion-*.csv` 另外保留根部COM速度和区间位置差分速度。差分是20ms区间均值，后端速度是区间末端瞬时值，
+瞬态中不应要求二者逐样本完全相等。MuJoCo导出metadata注明根速度取点，新旧导出按各自取点评估。
+
+### 修正后如何继续训练
+
+`resume=false`（默认）只读取网络/归一化，以本次配置重新初始化优化器和调度；用于这次奖励迁移。
+`resume=true` 只接受同阶段、任务未变且含新版优化器/训练进度的checkpoint，恢复四个Adam的动量、真实lr、
+全局更新/交互步数和调度进度。`total_frames` 表示本次追加预算，完成过的课程不会从0重来。
+仿真环境仍重新reset，这不是恢复物理轨迹的逐样本快照。
+
+旧checkpoint没有保存Adam状态，无法补造；不要对旧模型使用 `resume=true`。
+无根速度版旧教师可以作为新奖励的权重起点，建议明确小学习率并保留成熟课程：
+
+```bash
+CKPT=/实际的无根速度版teacher目录/files/checkpoint_final.pt
+CUDA_VISIBLE_DEVICES=1 python scripts/train.py \
+  task=G1/G1_settle +exp=train checkpoint_path="$CKPT" \
+  resume=false warm_start_progress=1.0 algo.lr=0.00001 \
+  task.num_envs=4096 total_frames=500000000 wandb.mode=offline \
+  exp_name=G1SETTLE-focused-teacher
+```
+
+`warm_start_progress=1.0` 保留全强度载荷、末端熵/隐特征正则设置；想重新安排课程时可设0到1的其他值。
+新版checkpoint随后真正同阶段续训用 `resume=true`，不要覆盖噪声或改奖励。
+日志 `lr/teacher_actual`、`lr/student_actual`、`lr/critic_actual`、`lr/estimator_actual` 来自优化器本身。
+教师修好后再跑adapt和finetune，不把旧学生测试结果当作新教师的验收。
+
+```bash
+CKPT=/实际的本版teacher目录/files/checkpoint_final.pt
+CUDA_VISIBLE_DEVICES=1 python scripts/train.py \
+  task=G1/G1_settle +exp=train checkpoint_path="$CKPT" resume=true \
+  task.num_envs=4096 total_frames=500000000 wandb.mode=offline
+
+CUDA_VISIBLE_DEVICES=1 python scripts/eval.py \
+  --checkpoint "$CKPT" --num-envs 1 --video --show-force --duration 25 --seed 0 \
+  --settle-force-mode stable --settle-force-magnitude 10 \
+  --settle-force-direction 1 0 0 --settle-force-bodies left_hand_mimic \
+  --settle-safe-force 15 --settle-force-start 2 --settle-force-end 20 --settle-force-ramp 4 \
+  --output-dir outputs_eval/focused_left10_safe15
+```
+
+10N/safe15：参考局部让位约3.33cm，身体低速；25N/safe15：身体稳态参考约0.222m/s。
+回放含20–25s完全撤力后的恢复观察。正/负X、正/负Y、左右手与多个seed都需复测；本补丁的CPU测试不代表策略已收敛。
+
 实现位于 `new_settle`。这是 GentleHumanoid 上新增的站姿／随力移动任务，不是原论文实验的复现。
 本版保留 safe=5–15 N，复用已有 teacher → adapt → finetune，不新增显式外力估计头。
 代码和 CPU 张量测试不能证明已学会走路，仍需实际训练与 Isaac 回放验收。
@@ -77,7 +153,9 @@ M_body * dv_ref/dt = F_follow - D_body * v_ref
 
 ## 从头训练
 
-本次修改改变了普通/特权观测布局和归一化维数，奖励保持原设计。必须重新训练 teacher → adapt → finetune，不能直接接旧 checkpoint。加载时会在归一化/权重加载前检查观测布局，结构错误直接报错。旧模型仍可使用自己保存的 cfg.yaml 回放。
+344维旧版迁移到326维无根速度版时，普通/特权观测布局和归一化维数变化，必须重新训练 teacher → adapt → finetune。
+本页顶部2026-12-04补丁保持326/487维度，已有无根速度版教师可warm-start；奖励迁移不能使用完整resume。
+加载时会在归一化/权重加载前检查观测布局，结构错误直接报错。旧模型仍可使用自己保存的 cfg.yaml 回放。
 在原本可以运行 Isaac 的训练环境执行，4096 环境按显存调整：
 
 ```bash

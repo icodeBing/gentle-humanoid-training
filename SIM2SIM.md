@@ -131,6 +131,10 @@ GUI和录制视频默认在地面画出pelvis link origin的水平投影轨迹�
 
 ## 模型与部署接口
 
+2026-12-04起新导出的 `policy.json` 包含 `root_velocity_point`：`link` 表示连杆原点，
+缺省/`com` 表示旧版质心速度。回放日志的实际根速度和跟踪误差遵循该字段；
+326维学生仍不读取根速度。不要修改旧导出的字段来冒充新训练结果。
+
 导出目录必须包含 `policy.onnx` 与同次导出的 `policy.json`；TorchScript `policy.pt` 可留作交叉验证。
 当前 profile 按导出 `policy.json` 的精确观测顺序区分两种学生输入：旧版 `[batch,344]`（含根速度），新版 `[batch,326]`（不含根速度）；动作均为 `[batch,29]`。新模型必须由新的 teacher → adapt → finetune 训练得到，不能修改旧模型的 metadata 冒充新模型。
 教师需要特权输入，当前单机器人入口会拒绝它。其他观测顺序、缺失关节或不一致的维数也会报错。

@@ -42,6 +42,11 @@ command:
   drive_vel_limit: 4.0
   drive_acc_limit: 1000.0
   following_rewards: true
+  link_velocity_tracking: true
+  focused_tracking: true
+  active_position_sigma: 0.02
+  active_velocity_sigma: 0.15
+  displacement_scale_floor: 0.01
   hand_reference_limit: 0.25
   tracking_sigma: 0.10
   moving_speed_threshold: 0.01
@@ -82,8 +87,8 @@ observation:
     yield_command: {}
     body_height: {body_names: ["pelvis", "torso_link", ".*ankle_roll_link"]}
     contact_forces: {body_names: ".*ankle_roll_link"}
-    root_linvel_b: {ema: 0.2}
-    root_linvel_history: {history_steps: [0, 1, 2, 3, 4], noise_std: 0.0}
+    root_linvel_b: {ema: 0.2, reference_point: link}
+    root_linvel_history: {history_steps: [0, 1, 2, 3, 4], noise_std: 0.0, reference_point: link}
     root_ang_vel_history: {history_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8], noise_std: 0.0}
     projected_gravity_history: {history_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8], noise_std: 0.0}
     joint_pos_history: {history_steps: [0, 1, 2, 3, 4, 5, 6, 7, 8], noise_std: 0.0}
@@ -97,6 +102,9 @@ reward:
   standing:
     force_target_tracking: {weight: 2.0}
     force_target_vel_tracking: {weight: 1.0}
+    active_point_position: {weight: 3.0}
+    active_point_velocity: {weight: 1.0}
+    active_point_displacement_error: {weight: 1.0}
     force_reward: {weight: 1.0}
     force_exd_penalty: {weight: 0.5}
     stand_height: {weight: 2.0}

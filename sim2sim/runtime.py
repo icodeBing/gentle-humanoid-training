@@ -27,6 +27,8 @@ class Simulation:
         self.meta = json.loads((self.export_dir / 'policy.json').read_text())
         self.cfg = yaml.safe_load(Path(config).read_text())
         meta = self.meta
+        if meta.get('root_velocity_point', 'com') not in ('link', 'com'):
+            raise ValueError('Unknown exported root velocity reference point')
         if meta.get('phase') not in ('adapt', 'finetune') or meta.get('in_keys') != ['policy']:
             raise ValueError('This profile requires a proprioceptive adapt/finetune student, not a teacher')
         if not meta.get('normalization_included') or not meta.get('deterministic'):
@@ -132,7 +134,9 @@ class Simulation:
         # velocity. MuJoCo free-joint translation velocity is at the link origin.
         rotation = self.rotation
         angular = rotation @ self.data.qvel[3:6]
-        linear = self.data.qvel[:3] + np.cross(angular, self.data.xipos[self.root] - self.data.xpos[self.root])
+        linear = self.data.qvel[:3].copy()
+        if self.meta.get('root_velocity_point', 'com') == 'com':
+            linear += np.cross(angular, self.data.xipos[self.root] - self.data.xpos[self.root])
         return linear.copy(), angular.copy()
 
     def foot_contact(self):

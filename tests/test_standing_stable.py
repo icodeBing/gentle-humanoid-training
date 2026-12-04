@@ -48,6 +48,9 @@ def tensor_command():
                   "_update_mixed_schedule", "_update_schedule", "_balance_factor",
                   "body_velocity_error", "command", "_reward_value",
                   "force_target_tracking", "force_target_vel_tracking", "heading_command", "force_priv"})
+    names.update({"point_velocity_w", "root_velocity_w", "_focused_state", "_masked_point_mean",
+                  "active_point_position", "active_point_velocity", "active_point_displacement_error",
+                  "_accumulate_focused_metrics"})
     for node in cls.body:
         if isinstance(node, ast.FunctionDef) and node.name in names:
             node.decorator_list = []
@@ -87,6 +90,8 @@ def make_command(magnitude=10., direction=(1., 0., 0.), bodies=None, **schedule)
         root_ang_vel_w=torch.zeros(1, 3), body_lin_vel_w=torch.zeros(1, 7, 3),
     )
     c.env = SimpleNamespace(step_dt=.02)
+    c.asset.data.body_link_lin_vel_w = c.asset.data.body_lin_vel_w
+    c.asset.data.root_link_lin_vel_w = c.asset.data.root_lin_vel_w
     c.force_apply_idx_asset = torch.arange(6)
     c.torso_idx_asset = 6
     for name in ["nominal_hand_b", "force_origin_b", "force_dir_b", "force_keypoint_b",

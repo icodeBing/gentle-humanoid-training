@@ -69,6 +69,7 @@ def play(cfg):
                 control_dt=float(cfg.task.sim.step_dt),
                 isaac_physics_dt=float(cfg.task.sim.isaac_physics_dt),
                 source_checkpoint=os.path.abspath(cfg.checkpoint_path),
+                root_velocity_point="link" if cfg.task.get("command", {}).get("link_velocity_tracking", False) else "com",
             )
             export_onnx(_policy, inputs, path, meta)
         except Exception:
