@@ -106,3 +106,55 @@ PYTHONPATH=. .venv-mjlab/bin/python scripts/train_mjlab.py \
 ```
 
 每个阶段写出 `checkpoint_final.pt`；adapt/finetune 还写出只接受 policy 张量的 `student_policy.pt`。`args.json`、`task.yaml` 和 `versions.json` 用于追溯训练条件。继续同一阶段时加入 `--resume --checkpoint <该阶段检查点>`；`--iterations` 表示此次追加的迭代数。TensorBoard 可从 `outputs/mjlab` 读取奖励及 target_speed/actual_speed/velocity_error/load/excess/hand_error 指标。
+
+## 回放与视频录制
+
+mjlab checkpoint 使用独立入口 `scripts/eval_mjlab.py`，不能用启动 Isaac 的 `scripts/eval.py`。此入口直接加载 actor 和归一化参数，不构建训练优化器：自动识别 train（teacher）、adapt 和 finetune（student）。teacher 读取 policy+priv；student 只读取 policy。这里的 `--checkpoint` 要传 `checkpoint_final.pt` 或 `model_*.pt`，不能传学生导出文件 `student_policy.pt`。若 checkpoint 旁有 `task.yaml`，会核对它和当前代码的关键任务配置，避免悄悄使用不同奖励/观测配置。
+
+服务器在仓库根目录激活 `.venv-mjlab` 后执行。新录制功能使用 Pillow 绘制 HUD，已有 Pillow >=10.1 无须重装；缺少时仅安装这个小包即可，不必重装 Torch/CUDA：
+
+```bash
+source .venv-mjlab/bin/activate
+python -c 'from PIL import ImageFont; ImageFont.load_default(size=18)'
+# 上一行提示缺少 PIL 或 size 参数时：
+# uv pip install --python .venv-mjlab/bin/python 'Pillow>=10.1'
+```
+
+先无外力观察教师是否能稳定站立（保存 20 秒视频，不打开窗口）：
+
+```bash
+python scripts/eval_mjlab.py \
+  --checkpoint outputs/mjlab/settle_teacher/checkpoint_final.pt \
+  --device cuda:0 --video --show-force --duration 20 --seed 0 \
+  --settle-force-mode off \
+  --output-dir outputs/mjlab/replay/teacher_no_force
+```
+
+对应 Isaac 回放参数的“左手 10 N 世界 +X 恒力，safe=15 N，2 秒开始、20 秒结束、4 秒 ramp”示例：
+
+```bash
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=1 \
+python scripts/eval_mjlab.py \
+  --checkpoint outputs/mjlab/settle_teacher/checkpoint_final.pt \
+  --device cuda:0 --num-envs 1 --video --show-force --duration 24 --seed 0 \
+  --settle-force-mode stable --settle-force-magnitude 10 \
+  --settle-force-direction 1 0 0 --settle-force-bodies left_hand_mimic \
+  --settle-safe-force 15 --settle-force-start 2 --settle-force-end 20 \
+  --settle-force-ramp 4 \
+  --output-dir outputs/mjlab/replay/teacher_safe15_force10
+```
+
+选择 GPU 0 时省略 `CUDA_VISIBLE_DEVICES=1`。设定 `CUDA_VISIBLE_DEVICES=1` 后，物理 GPU 1 在进程内部仍叫 `cuda:0`。这里录制 24 秒以包含撤力后的 4 秒；如果只需要原来的 20 秒视频，使用 `--duration 20`。
+
+`stable` 的 magnitude 为**每个选中刚体**的恒力，方向为世界坐标；两个手各 10 N 同向时合力为 20 N。`left_hand_mimic` / `right_hand_mimic` 是兼容别名，实际映射到 `left_wrist_yaw_link` / `right_wrist_yaw_link`。`spring` 为持续弹簧（忽略 start/end/ramp），`pulse` 为带 start/end/ramp 的弹簧，方向在机器人根部坐标系中，用 `--settle-spring-stiffness` 和 `--settle-spring-offset` 控制。`random` 使用完整强度训练载荷分布；safe-force 在上述模式下仍按参数固定。默认关闭模型参数和 motor offset 随机化，保留训练中的传感器噪声、动作延迟和滤波；`--no-sensor-noise` 仅关闭传感器噪声。
+
+每次回放保存：
+
+- `replay.mp4`：仅 `--video` 时生成，默认 1280×720、50 fps。相机从正面观察全身，距离 2.8 m、俯视 20°、方位角 180°（已用 G1 MJCF 渲染确认面部、胸前和膝盖可见），跟随机器人移动，给顶部 HUD 留出空间。`--show-force` 显示刚体质心处的实际外力箭头、世界合力和身体速度/参考速度 HUD。
+- `forces.csv`：每个时刻、每个交互刚体的实际外力、safe、root 位移/速度、本轮已执行参考速度、奖励及终止状态；无视频也会写出。
+- `summary.json`：checkpoint phase、实际时长、步数、总奖励，以及正常到时/跌倒/超时/窗口关闭原因。
+- `args.json`：本次回放参数。
+
+回放默认单环境、关闭自动 reset，跌倒时立即停止并保留末帧，避免反复重置掩盖失败。`--duration` 会延长配置中的 timeout 上限以覆盖请求时长，不关闭跌倒终止条件。输出目录已有上述文件时会拒绝覆盖；省略 `--output-dir` 自动生成新目录。若要看本地窗口，加入 `--play`（需要桌面 DISPLAY）；仅 `--video` 用 EGL 无窗口录制。`--play` 为有限时长的被动观看窗口，不接入鼠标扰动力。
+
+查看学生时只需把 checkpoint 路径换成 `outputs/mjlab/settle_adapt/checkpoint_final.pt` 或 `outputs/mjlab/settle_student/checkpoint_final.pt`，其余命令一致。更换 force magnitude 为 25 N、safe=15 N 可检查超阈值跟随；先比较无力、10 N 和 25 N 三种场景，再分析训练结果。

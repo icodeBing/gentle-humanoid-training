@@ -1,0 +1,212 @@
+"""Replay native SETTLE mjlab checkpoints, with headless MP4 and force logs."""
+
+import argparse
+from copy import copy
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint", type=Path, required=True)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--num-envs", type=int, choices=(1,), default=1,
+                        help="Single robot replay; no auto-reset after falling")
+    parser.add_argument("--duration", type=float, default=20.)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--video", action="store_true", help="Record MP4 without requiring a display")
+    parser.add_argument("--play", action="store_true", help="Also open a local MuJoCo window (requires DISPLAY)")
+    parser.add_argument("--show-force", action="store_true", help="Show physical force arrows and video HUD")
+    parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=720)
+    parser.add_argument("--no-sensor-noise", action="store_true")
+    parser.add_argument("--settle-force-mode", choices=("random", "off", "stable", "spring", "pulse"), default="off")
+    parser.add_argument("--settle-force-magnitude", type=float, default=10., help="N per selected body, for stable mode")
+    parser.add_argument("--settle-force-direction", type=float, nargs=3, default=(1., 0., 0.),
+                        help="World direction for stable; body direction for spring/pulse")
+    parser.add_argument("--settle-force-bodies", nargs="+",
+                        help="MJCF names; left/right_hand_mimic aliases accepted; default left hand (all for random)")
+    parser.add_argument("--settle-safe-force", type=float, default=15.)
+    parser.add_argument("--settle-force-start", type=float, default=2.)
+    parser.add_argument("--settle-force-end", type=float)
+    parser.add_argument("--settle-force-ramp", type=float, default=0.)
+    parser.add_argument("--settle-spring-stiffness", type=float, default=100.)
+    parser.add_argument("--settle-spring-offset", type=float, default=.2)
+    args = parser.parse_args(argv)
+    if not args.checkpoint.is_file():
+        parser.error(f"Checkpoint does not exist: {args.checkpoint}")
+    values = (args.duration, args.settle_force_magnitude, args.settle_safe_force,
+              args.settle_force_start, args.settle_force_ramp, args.settle_spring_stiffness,
+              args.settle_spring_offset, *args.settle_force_direction)
+    if not all(math.isfinite(x) for x in values):
+        parser.error("Replay values must be finite")
+    if args.duration <= 0 or args.width < 320 or args.height < 240 or args.width % 2 or args.height % 2:
+        parser.error("Duration must be positive; width/height must be even and at least 320x240")
+    if not 5 <= args.settle_safe_force <= 15:
+        parser.error("Safe force must be within 5..15 N")
+    if min(args.settle_force_magnitude, args.settle_force_start, args.settle_force_ramp,
+           args.settle_spring_stiffness, args.settle_spring_offset) < 0:
+        parser.error("Force, times, stiffness and offset must be non-negative")
+    if sum(x*x for x in args.settle_force_direction) < 1e-12:
+        parser.error("Force direction must be nonzero")
+    if args.settle_force_end is not None and (not math.isfinite(args.settle_force_end)
+                                             or args.settle_force_end <= args.settle_force_start):
+        parser.error("Force end must be finite and greater than force start")
+    if args.settle_force_mode == "pulse" and args.settle_force_end is None:
+        parser.error("Pulse requires --settle-force-end")
+    return args
+
+
+def main():
+    args = parse_args()
+    # MuJoCo selects the GL backend on import. Headless video uses EGL by
+    # mjlab's default; a native window needs GLFW instead.
+    if args.play:
+        os.environ["MUJOCO_GL"] = "glfw"
+    import torch
+    import yaml
+    from mjlab.envs import ManagerBasedRlEnv
+    from gentle_mjlab.env_cfg import make_env_cfg
+    from gentle_mjlab.learning import SettleActor, runner_config
+    from gentle_mjlab.replay import (ReplayLog, VideoWriter, checkpoint_phase, configure_load,
+                                    draw_forces, frame_count, hud_lines, policy_input)
+    from gentle_mjlab.task import SOURCE_CONFIG
+
+    checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
+    # Validate schema/phase before allocating simulation/renderer resources.
+    phase = checkpoint_phase(checkpoint, checkpoint.get("joint_names", []) if isinstance(checkpoint, dict) else [])
+    saved_task = args.checkpoint.parent / "task.yaml"
+    if saved_task.is_file():
+        saved, current = yaml.safe_load(saved_task.read_text()), yaml.safe_load(SOURCE_CONFIG.read_text())
+        if any(saved.get(key) != current.get(key) for key in ("command", "observation", "action", "reward")):
+            raise ValueError("task.yaml beside checkpoint differs from this checkout; use its training code/config")
+
+    cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False)
+    cfg.auto_reset = False
+    cfg.episode_length_s = max(30., args.duration + .02)
+    cfg.viewer.width, cfg.viewer.height = args.width, args.height
+    cfg.viewer.max_extra_envs = 0
+    # AUTO is a free camera in mjlab 1.6.1: entity_name alone does not
+    # enable tracking, so the old default looked at the ground origin.
+    # Track the robot at body height and frame the full silhouette below HUD.
+    cfg.viewer.origin_type = cfg.viewer.OriginType.ASSET_ROOT
+    cfg.viewer.lookat = (0., 0., .8)
+    # Verified against the G1 MJCF: 180 degrees shows face/chest/kneecaps;
+    # 30 degrees observes the back of this model in MuJoCo's camera convention.
+    cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth = 2.8, -20., 180.
+
+    class ReplayEnv(ManagerBasedRlEnv):
+        def update_visualizers(self, visualizer):
+            if args.show_force:
+                draw_forces(visualizer, self.command_manager.get_term("settle").task, self.scene["robot"])
+
+    output = args.output_dir or Path("outputs/mjlab/replay") / f"{datetime.now():%Y%m%d_%H%M%S_%f}-{phase}"
+    output.mkdir(parents=True, exist_ok=True)
+    # Never silently replace a previous recording/log in an explicit directory.
+    for filename in ("forces.csv", "replay.mp4", "summary.json", "args.json"):
+        if (output / filename).exists():
+            raise FileExistsError(f"Replay output already exists: {output / filename}; choose a new --output-dir")
+    (output / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
+    env = ReplayEnv(cfg, device=args.device, render_mode="rgb_array" if args.video else None)
+    video = log = window = None
+    steps = 0
+    terminated = truncated = False
+    reward_sum = 0.
+    stop_reason = "duration"
+    try:
+        robot = env.scene["robot"]
+        checkpoint_phase(checkpoint, robot.joint_names)
+        term = env.command_manager.get_term("settle")
+        c = term.task
+        names = configure_load(c, args)
+        term.proprio.noise_enabled = not args.no_sensor_noise
+        env.reset()
+        c.before_update()  # Prepare interval zero using the evaluation schedule.
+        # get_observations() would return the manager's cached reset frame.
+        # Recompute after changing references; our histories live in Proprioception
+        # and are not advanced by observation-manager computation.
+        obs = env.observation_manager.compute(update_history=True)
+        model_cfg = runner_config(phase)["actor"]
+        for key in ("class_name", "cnn_cfg", "rnn_type", "rnn_hidden_dim", "rnn_num_layers"):
+            model_cfg.pop(key, None)
+        actor = SettleActor(obs, {"actor": ("policy", "priv")}, "actor",
+                            env.action_manager.total_action_dim, **model_cfg).to(args.device).eval()
+        actor.load_state_dict(checkpoint["actor_state_dict"], strict=True)
+        print(f"[Replay] phase={phase} ({'teacher' if phase == 'train' else 'student'}), bodies={names}")
+        print(f"[Replay] output={output.resolve()}; stop at first fall; action sampling disabled")
+        log = ReplayLog(output / "forces.csv")
+        if args.video:
+            video = VideoWriter(output / "replay.mp4", args.width, args.height, 1. / env.step_dt)
+        if args.play:
+            import mujoco
+            import mujoco.viewer
+            native_model = copy(env.sim.mj_model)
+            native_data = mujoco.MjData(native_model)
+            window = mujoco.viewer.launch_passive(native_model, native_data)
+            window.cam.distance, window.cam.elevation, window.cam.azimuth = (
+                cfg.viewer.distance, cfg.viewer.elevation, cfg.viewer.azimuth)
+        with torch.inference_mode():
+            for step in range(frame_count(args.duration, env.step_dt)):
+                started = time.monotonic()
+                reference = c.root_vel_ref_w.clone()
+                action = actor(policy_input(obs, phase), stochastic_output=False)
+                obs, reward, terminations, timeouts, _ = env.step(action)
+                if not all(torch.isfinite(v).all() for v in obs.values()) or not torch.isfinite(reward).all():
+                    raise FloatingPointError("Non-finite replay observations/reward")
+                terminated, truncated = bool(terminations[0]), bool(timeouts[0])
+                steps = step + 1
+                elapsed = steps * env.step_dt
+                reward_sum += float(reward[0])
+                log.write(elapsed, c, robot, reference, float(reward[0]), terminated, truncated)
+                if video:
+                    frame = env.render()
+                    text = hud_lines(elapsed, phase, c, robot, reference) if args.show_force else None
+                    video.write(frame, text)
+                if window:
+                    from mjlab.viewer.native.visualizer import MujocoNativeDebugVisualizer
+                    with window.lock():
+                        native_data.qpos[:] = env.sim.data.qpos[0].cpu().numpy()
+                        native_data.qvel[:] = env.sim.data.qvel[0].cpu().numpy()
+                        mujoco.mj_forward(native_model, native_data)
+                        window.cam.lookat[:] = robot.data.root_link_pos_w[0].cpu().numpy()
+                        window.user_scn.ngeom = 0
+                        if args.show_force:
+                            draw_forces(MujocoNativeDebugVisualizer(window.user_scn, native_model, env_idx=0), c, robot)
+                    window.sync()
+                    if not window.is_running():
+                        stop_reason = "window_closed"
+                        break
+                    time.sleep(max(0., env.step_dt - (time.monotonic() - started)))
+                if terminated or truncated:
+                    stop_reason = "fall" if terminated else "timeout"
+                    print(f"[Replay] stopped at {elapsed:.2f} s: {stop_reason}")
+                    break
+    finally:
+        if window:
+            window.close()
+        if video:
+            video.close()
+        if log:
+            log.close()
+        env.close()
+    summary = dict(phase=phase, checkpoint=str(args.checkpoint.resolve()), steps=steps,
+        duration_s=steps * env.step_dt, stop_reason=stop_reason, terminated=terminated,
+        truncated=truncated, reward_sum=reward_sum, seed=args.seed,
+        video_frames=video.frames if video else 0)
+    (output / "summary.json").write_text(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2))
+    if video:
+        print(f"Video: {(output / 'replay.mp4').resolve()}")
+    print(f"Force log: {(output / 'forces.csv').resolve()}")
+
+
+if __name__ == "__main__":
+    main()
