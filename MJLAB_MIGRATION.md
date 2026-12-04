@@ -1,5 +1,37 @@
 # Isaac Lab → mjlab：移植流程与 SETTLE 实现范围
 
+## 2026-12-04 同步修正
+
+任务方程与 `new_settle` 同步：增加受力/恢复点独立的位置、速度和归一化位移误差项；
+不改变326维学生输入、safe阈值、弹簧/恒力采样或身体导纳。具体公式、权重和验收见
+[SETTLE_FOLLOWING.md](SETTLE_FOLLOWING.md)。源Isaac已改为连杆原点速度，与本移植的
+`EntityData` 约定一致。学生仍无真实根速度输入。
+
+mjlab采用 `settle_schema=2`（网络输入布局不变）和 `settle_task_revision=2`
+（连杆取点/受力点奖励版本）。RSL-RL原本已恢复主Adam和学习率；本次补充特征适应Adam、阶段/
+任务版本检查，并将保存的迭代索引改为下一更新位置，避免resume重复最后一个更新编号。
+旧模型只可显式warm-start，不能把它当作新奖励的完整训练状态。
+
+```bash
+# 使用本分支的mjlab Python环境；CKPT必须是原生mjlab checkpoint。
+PYTHONPATH=. .venv-mjlab/bin/python scripts/train_mjlab.py \
+  --phase train --warm-start --checkpoint "$CKPT" --learning-rate 0.00001 \
+  --num-envs 256 --iterations 5000 --steps-per-env 32 \
+  --log-dir outputs/mjlab/focused_teacher
+
+# 以后本版任务不变时，同阶段完整续训：不覆盖learning-rate。
+PYTHONPATH=. .venv-mjlab/bin/python scripts/train_mjlab.py \
+  --phase train --resume --checkpoint outputs/mjlab/focused_teacher/checkpoint_final.pt \
+  --num-envs 256 --iterations 5000 --steps-per-env 32 \
+  --log-dir outputs/mjlab/focused_teacher_resume
+```
+
+warm-start明确使用成熟载荷课程，重新初始化优化器；resume校验checkpoint旁的task.yaml与当前任务一致。
+回放 `forces.csv` 增加每点实际/参考位置、原点/COM/位置差分速度、实际/参考局部位移、
+expected/interact/drive和误差，参考在physics前快照，不与下一事件目标混用。
+新增 `settle/below_safe_*` 指标通过runner写入日志；注意同时检查条件样本数，不把无样本的0当作通过。
+改后的GPU reset、采样、短训与加载请运行 `bash scripts/smoke_mjlab.sh`，CPU回归不能证明真实训练收敛。
+
 ## 迁移的判断标准
 
 复用任务定义和控制方程，通常可以迁移；复用 Isaac 实现代码，通常不行。Isaac USD/PhysX 与 mjlab 的 MJCF/MuJoCo-Warp 使用不同的资产表示、状态缓存、接触传感器和执行时序。可验收的移植至少要重建这些后端适配，并通过坐标、单位、时序、基线任务和检查点验收。能 import 或开始 PPO 不等于行为等价，更不等于策略学会了任务。

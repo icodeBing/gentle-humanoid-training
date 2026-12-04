@@ -107,7 +107,7 @@ class SettleCommand(CommandTerm):
         reset_ids = (dt == 0).nonzero().flatten() if isinstance(dt, torch.Tensor) else None
         saved = {}
         if reset_ids is not None and len(reset_ids):
-            immutable = {"metric_sums", "threshold_metric_sums", "force_apply_idx_asset",
+            immutable = {"metric_sums", "threshold_metric_sums", "focused_metric_sums", "force_apply_idx_asset",
                          "lower_joint_ids", "eval_force_body_mask"}
             saved = {k: v[reset_ids].clone() for k, v in vars(c).items()
                      if k not in immutable and isinstance(v, torch.Tensor)

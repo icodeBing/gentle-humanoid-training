@@ -79,6 +79,27 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(rows[0]["terminated"], "True")
         self.assertIn("0.100", hud_lines(.02, "train", c, robot, reference)[2])
 
+    def test_csv_preserves_executed_hand_reference_and_velocity_point(self):
+        _,c=port_command(magnitude=10.)
+        c.threshold_following=c.link_velocity_tracking=True
+        c.before_update();held=ReplayLog.capture(c);c.step(0)
+        robot=SimpleNamespace(body_names=c.asset.body_names,data=SimpleNamespace(
+            root_link_pos_w=torch.zeros(1,3),root_link_lin_vel_w=torch.zeros(1,3)))
+        c.asset.data.body_link_lin_vel_w=torch.full((1,7,3),.25)
+        c.asset.data.body_lin_vel_w=torch.full((1,7,3),-5.)
+        c.asset.data.body_pos_w[0,5,0]=.01
+        c.force_keypoint_w.fill_(99)
+        with tempfile.TemporaryDirectory() as tmp:
+            log=ReplayLog(Path(tmp)/'forces.csv')
+            log.write(.02,c,robot,torch.zeros(1,3),1.,False,False,held);log.close()
+            with (Path(tmp)/'forces.csv').open() as saved:rows=list(csv.DictReader(saved))
+        row=rows[5]
+        self.assertEqual(row['hand_velocity_point'],'link')
+        self.assertAlmostEqual(float(row['hand_vel_actual_x_m_s']),.25)
+        self.assertAlmostEqual(float(row['hand_vel_com_x_m_s']),-5.)
+        self.assertAlmostEqual(float(row['hand_vel_fd_x_m_s']),.5)
+        self.assertAlmostEqual(float(row['hand_pos_ref_x_m']),held['position'][0,5,0].item())
+
     def test_random_replay_keeps_stiffness_and_body_sampling(self):
         with tempfile.TemporaryDirectory() as tmp:
             ckpt = Path(tmp) / "model.pt"

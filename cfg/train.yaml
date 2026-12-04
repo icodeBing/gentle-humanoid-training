@@ -17,6 +17,8 @@ eval_render: false
 save_interval: 150
 seed: 0
 checkpoint_path: null
+resume: false  # false: weights/normalizers only; true: same-phase full training state
+warm_start_progress: 0.0  # use 1.0 with a mature teacher after reward changes
 vecnorm: ${oc.select:algo.vecnorm,train}
 
 camera_follow: false

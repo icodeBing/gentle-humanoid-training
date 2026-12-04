@@ -157,6 +157,7 @@ def main():
             for step in range(frame_count(args.duration, env.step_dt)):
                 started = time.monotonic()
                 reference = c.root_vel_ref_w.clone()
+                reference_state = log.capture(c)
                 action = actor(policy_input(obs, phase), stochastic_output=False)
                 obs, reward, terminations, timeouts, _ = env.step(action)
                 if not all(torch.isfinite(v).all() for v in obs.values()) or not torch.isfinite(reward).all():
@@ -165,7 +166,7 @@ def main():
                 steps = step + 1
                 elapsed = steps * env.step_dt
                 reward_sum += float(reward[0])
-                log.write(elapsed, c, robot, reference, float(reward[0]), terminated, truncated)
+                log.write(elapsed, c, robot, reference, float(reward[0]), terminated, truncated, reference_state)
                 if video:
                     frame = env.render()
                     text = hud_lines(elapsed, phase, c, robot, reference) if args.show_force else None

@@ -1,5 +1,4 @@
-# Port of StandingImpedanceCommand at source commit 0e173fb.
-# Keep task equations synchronized; backend interfaces live in compat.py.
+# Synchronized task equations; backend interfaces live in compat.py.
 """Stationary whole-body compliance task.
 
 This command keeps the useful part of GentleHumanoid's interaction model
@@ -15,7 +14,6 @@ import torch
 
 from .compat import Command, quat_apply, quat_apply_inverse
 from .admittance import AdmittanceMassChain, clamp_norm
-
 
 
 def _exp_error(error: torch.Tensor, sigma: float) -> torch.Tensor:
@@ -58,6 +56,11 @@ class StandingImpedanceCommand(Command):
         constant_excess_range: tuple[float, float] = (2.0, 20.0),
         load_curriculum_fraction: float = 0.25,
         student_train: bool = False,
+        link_velocity_tracking: bool = False,
+        focused_tracking: bool = False,
+        active_position_sigma: float = 0.02,
+        active_velocity_sigma: float = 0.15,
+        displacement_scale_floor: float = 0.01,
         body_patterns: list[str] = [".*shoulder_yaw_link", ".*wrist_roll_link", ".*hand_mimic"],
         lower_joint_pattern: str = ".*(waist|hip|knee|ankle).*",
         **kwargs,
@@ -80,6 +83,15 @@ class StandingImpedanceCommand(Command):
         if not 0.0 <= self.hand_offset_random_prob <= 1.0:
             raise ValueError("hand_offset_random_prob must be between zero and one")
         self.following_rewards = bool(following_rewards)
+        self.link_velocity_tracking = bool(link_velocity_tracking)
+        self.focused_tracking = bool(focused_tracking)
+        self.active_position_sigma = float(active_position_sigma)
+        self.active_velocity_sigma = float(active_velocity_sigma)
+        self.displacement_scale_floor = float(displacement_scale_floor)
+        if not all(math.isfinite(x) and x > 0 for x in (
+            self.active_position_sigma, self.active_velocity_sigma, self.displacement_scale_floor
+        )):
+            raise ValueError("Focused tracking scales must be finite and positive")
         # Opt in through the new task config; old checkpoint configs keep their
         # original observations, reward semantics and replay dynamics.
         self.threshold_following = bool(threshold_following)
@@ -127,13 +139,7 @@ class StandingImpedanceCommand(Command):
             raise ValueError(f"No interaction bodies matched {body_patterns}")
         self.force_apply_idx_asset = torch.tensor(body_ids, device=self.device, dtype=torch.long)
         self.num_force_bodies = len(body_ids)
-        # Isaac's USD names the interaction body ``hand_mimic``.  The stock
-        # mjlab G1 MJCF ends at ``wrist_yaw_link``; treat that distal wrist
-        # body as the hand contact proxy while preserving left/right balance.
-        self.hand_force_indices = [
-            j for j, i in enumerate(body_ids)
-            if any(token in self.asset.body_names[i] for token in ("hand_mimic", "wrist_yaw_link"))
-        ]
+        self.hand_force_indices = [j for j, i in enumerate(body_ids) if any(token in self.asset.body_names[i] for token in ("hand_mimic", "wrist_yaw_link"))]
         if force_body_sampling == "balanced_hands" and len(self.hand_force_indices) != 2:
             raise ValueError("balanced_hands sampling requires left and right hand bodies")
         self.torso_idx_asset = next(
@@ -211,6 +217,7 @@ class StandingImpedanceCommand(Command):
         self.joint_pos_boot_protect = self.init_joint_pos.clone()
         self._cum_error = torch.zeros(self.num_envs, 3, device=self.device)
         self._reward_reference = {}
+        self.focused_metric_sums = torch.zeros(8, device=self.device)
         self._reward_reference_valid = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.skip_ref = True
         # Optional deterministic schedule used only by evaluation replay.
@@ -339,6 +346,7 @@ class StandingImpedanceCommand(Command):
         else:
             active &= ~(torch.rand(n, 1, 1, device=self.device) < 0.25)
         return active & self.eval_force_body_mask.reshape(1, -1, 1)
+
 
     def force_reset(self, env_ids: torch.Tensor):
         self.force_applied_w[env_ids] = 0.0
@@ -665,6 +673,69 @@ class StandingImpedanceCommand(Command):
         mask = self._reward_value("enabled", self.force_enable).squeeze(-1).to(values.dtype)
         return (values * mask).sum(-1, keepdim=True) / mask.sum(-1, keepdim=True).clamp_min(1.0)
 
+    def point_velocity_w(self):
+        # Isaac body_lin_vel_w is a COM velocity, while body_pos_w is a link
+        # origin. Never compare those different points in the new task.
+        if getattr(self, "link_velocity_tracking", False):
+            return self.asset.data.body_link_lin_vel_w
+        return self.asset.data.body_lin_vel_w
+
+    def root_velocity_w(self):
+        if getattr(self, "link_velocity_tracking", False):
+            return self.asset.data.root_link_lin_vel_w
+        return self.asset.data.root_lin_vel_w
+
+    def _focused_state(self):
+        target = self._reward_value("hand_position_b", self.force_keypoint_b)
+        nominal = self._reward_value("nominal_b", self.nominal_hand_b)
+        desired = target - nominal
+        actual = self._current_hand_b() - nominal
+        # Keep a recovering point active after the external load is removed.
+        mask = self._reward_value("enabled", self.force_enable).squeeze(-1)
+        mask = mask | (desired.norm(dim=-1) > 0.005)
+        return actual, desired, mask
+
+    def _masked_point_mean(self, values, mask):
+        weights = mask.to(values.dtype)
+        return (values * weights).sum(-1, keepdim=True) / weights.sum(-1, keepdim=True).clamp_min(1)
+
+    def active_point_position(self):
+        actual, desired, mask = self._focused_state()
+        errors = (actual - desired).norm(dim=-1)
+        score = self._masked_point_mean(torch.exp(-errors / self.active_position_sigma), mask)
+        return score, mask.any(-1, keepdim=True) & self.focused_tracking
+
+    def active_point_velocity(self):
+        _, _, mask = self._focused_state()
+        target = self._reward_value("hand_velocity", self.force_keypoint_vel_w)
+        errors = (self.point_velocity_w()[:, self.force_apply_idx_asset] - target).norm(dim=-1)
+        score = self._masked_point_mean(torch.exp(-errors / self.active_velocity_sigma), mask)
+        return score, mask.any(-1, keepdim=True) & self.focused_tracking
+
+    def active_point_displacement_error(self):
+        actual, desired, mask = self._focused_state()
+        # Relative error: freezing costs 0.5, reverse yielding costs more.
+        # The floor handles weak loads/release without division by zero.
+        scale = desired.norm(dim=-1).clamp_min(self.displacement_scale_floor)
+        error = (actual - desired).norm(dim=-1) / scale
+        huber = torch.where(error < 1, 0.5 * error.square(), error - 0.5).clamp_max(4)
+        return -self._masked_point_mean(huber, mask), mask.any(-1, keepdim=True) & self.focused_tracking
+
+    def _accumulate_focused_metrics(self):
+        actual, desired, active = self._focused_state()
+        load = self._reward_value("input", self.follow_input_force_w).norm(dim=-1)
+        safe = self._reward_value("safe", self.safe_force_limit).squeeze(-1)
+        below = active & ((load > 0.1) & (load <= safe))[:, None]
+        errors = (actual - desired).norm(dim=-1)
+        velocity = self.point_velocity_w()[:, self.force_apply_idx_asset]
+        v_error = (velocity - self._reward_value("hand_velocity", self.force_keypoint_vel_w)).norm(dim=-1)
+        directional = below & (desired.norm(dim=-1) >= 0.005)
+        gain = (actual * desired).sum(-1) / desired.square().sum(-1).clamp_min(1e-6)
+        self.focused_metric_sums += torch.stack([
+            (errors * below).sum(), (v_error * below).sum(), below.sum(),
+            (gain.clamp(-4, 4) * directional).sum(), ((gain < 0) & directional).sum(), directional.sum(),
+            (errors * active).sum(), active.sum()])
+
     def _heading_error(self):
         forward = torch.zeros_like(self.heading_ref_w)
         forward[:, 0] = 1.0
@@ -676,7 +747,7 @@ class StandingImpedanceCommand(Command):
 
     def _accumulate_tracking_metrics(self):
         moving = self._moving().squeeze(-1)
-        speed = self.asset.data.root_lin_vel_w[:, :2]
+        speed = self.root_velocity_w()[:, :2]
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
         target_speed = target.norm(dim=-1)
         error = (speed - target).norm(dim=-1)
@@ -687,7 +758,7 @@ class StandingImpedanceCommand(Command):
         force_error = (self.force_applied_w-expected).norm(dim=-1)
         hand_error = (self.asset.data.body_pos_w[:, self.force_apply_idx_asset]-hand_target).norm(dim=-1)
         contact = self.contact_sensor.data.current_contact_time[:, self.foot_sensor_ids] > 0
-        foot_speed = self.asset.data.body_lin_vel_w[:, self.foot_asset_ids, :2].norm(dim=-1)
+        foot_speed = self.point_velocity_w()[:, self.foot_asset_ids, :2].norm(dim=-1)
         tracked = moving & (error < self.tracking_tolerance) & (progress >= 0.8)
         values = [
             moving.sum(), (~moving).sum(), (error * moving).sum(),
@@ -700,6 +771,8 @@ class StandingImpedanceCommand(Command):
             contact.sum(), (contact.sum(-1) == 1).sum(),
         ]
         self.metric_sums += torch.stack(values)
+        if getattr(self, "focused_tracking", False):
+            self._accumulate_focused_metrics()
         if self.threshold_following:
             norm = self._reward_value("input", self.follow_input_force_w).norm(dim=-1)
             excess = self._reward_value("excess", self.follow_excess_force_w).norm(dim=-1)
@@ -732,6 +805,16 @@ class StandingImpedanceCommand(Command):
         ]).detach().cpu().tolist()
         self.metric_sums.zero_()
         result = {f"settle/{name}": value for name, value in zip(names, values)}
+        if getattr(self, "focused_tracking", False):
+            f = self.focused_metric_sums
+            names = ["below_safe_point_error_m", "below_safe_point_velocity_error_m_s",
+                     "below_safe_displacement_gain", "below_safe_reverse_fraction",
+                     "focused_point_error_m", "below_safe_point_samples", "below_safe_direction_samples"]
+            values = torch.stack([f[0]/f[2].clamp_min(1), f[1]/f[2].clamp_min(1),
+                                  f[3]/f[5].clamp_min(1), f[4]/f[5].clamp_min(1),
+                                  f[6]/f[7].clamp_min(1), f[2], f[5]]).detach().cpu().tolist()
+            result.update({f"settle/{k}": v for k, v in zip(names, values)})
+            f.zero_()
         if self.threshold_following:
             stats = self.threshold_metric_sums
             extra_names = ["constant_load_fraction", "over_safe_fraction", "known_planar_load_N",
@@ -750,6 +833,7 @@ class StandingImpedanceCommand(Command):
                 self._reward_reference = {name: value.clone() for name, value in dict(
                     velocity=self.root_vel_ref_w, expected=self.force_expected_w,
                     hand_position=self.force_keypoint_w, hand_velocity=self.force_keypoint_vel_w,
+                    hand_position_b=self.force_keypoint_b, nominal_b=self.nominal_hand_b,
                     enabled=self.force_enable, constant=self._constant_mask(), safe=self.safe_force_limit,
                     input=self.follow_input_force_w, excess=self.follow_excess_force_w).items()}
                 self._reward_reference_valid[:] = True
@@ -858,7 +942,7 @@ class StandingImpedanceCommand(Command):
 
     def force_target_vel_tracking(self):
         target = self._reward_value("hand_velocity", self.force_keypoint_vel_w)
-        error = (self.asset.data.body_lin_vel_w[:, self.force_apply_idx_asset] - target).norm(dim=-1).mean(dim=-1, keepdim=True)
+        error = (self.point_velocity_w()[:, self.force_apply_idx_asset] - target).norm(dim=-1).mean(dim=-1, keepdim=True)
         return _exp_error(error, 0.5)
 
     def force_reward(self):
@@ -899,7 +983,7 @@ class StandingImpedanceCommand(Command):
         return score * (1.0 - 0.9 * self._moving().float()) if self.following_rewards else score
 
     def body_yield_velocity(self):
-        speed = self.asset.data.root_lin_vel_w[:, :2]
+        speed = self.root_velocity_w()[:, :2]
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
         error = (speed - target).norm(dim=-1, keepdim=True)
         if self.following_rewards:
@@ -913,7 +997,7 @@ class StandingImpedanceCommand(Command):
         return force_active * _exp_error(error, 0.35) + (1.0 - force_active) * _exp_error(speed.norm(dim=-1, keepdim=True), 0.20)
 
     def body_rest_velocity(self):
-        speed = self.asset.data.root_lin_vel_w[:, :2].norm(dim=-1, keepdim=True)
+        speed = self.root_velocity_w()[:, :2].norm(dim=-1, keepdim=True)
         return torch.exp(-(speed / 0.08).square()), ~self._moving()
 
     def _balance_factor(self):
@@ -925,12 +1009,12 @@ class StandingImpedanceCommand(Command):
         # A dense Huber cost still distinguishes progress when the exponential
         # tracking score is near zero. Applies during braking and at rest too.
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
-        error = (self.asset.data.root_lin_vel_w[:, :2] - target).norm(dim=-1, keepdim=True) / 0.20
+        error = (self.root_velocity_w()[:, :2] - target).norm(dim=-1, keepdim=True) / 0.20
         return -torch.where(error < 1.0, 0.5 * error.square(), error - 0.5)
 
     def body_yield_stall(self):
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
-        progress = (self.asset.data.root_lin_vel_w[:, :2] * target).sum(-1, keepdim=True)
+        progress = (self.root_velocity_w()[:, :2] * target).sum(-1, keepdim=True)
         progress = progress / target.square().sum(-1, keepdim=True).clamp_min(1e-6)
         # Zero speed costs one; reverse motion costs up to two. Overspeed is
         # handled by the vector tracking score rather than rewarded here.
@@ -946,7 +1030,7 @@ class StandingImpedanceCommand(Command):
         touchdown = self.contact_sensor.compute_first_contact(self.env.step_dt)[:, self.foot_sensor_ids]
         air_time = self.contact_sensor.data.last_air_time[:, self.foot_sensor_ids]
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
-        progress = (self.asset.data.root_lin_vel_w[:, :2] * target).sum(-1, keepdim=True)
+        progress = (self.root_velocity_w()[:, :2] * target).sum(-1, keepdim=True)
         progress = progress / target.square().sum(-1, keepdim=True).clamp_min(1e-6)
         # Reward short steps only when translating in the commanded direction.
         # Merely hopping or standing on one leg does not earn this term.

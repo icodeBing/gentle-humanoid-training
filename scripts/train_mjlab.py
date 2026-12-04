@@ -19,6 +19,8 @@ def parse_args():
     parser.add_argument("--minibatches", type=int, default=8)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--resume", action="store_true", help="Continue the same phase, including optimizers/curriculum")
+    parser.add_argument("--warm-start", action="store_true", help="Load same-phase weights with fresh optimizers after task/reward changes")
+    parser.add_argument("--learning-rate", type=float, help="Initial rate for fresh/warm-start training (cannot override resume)")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--log-dir", type=Path)
@@ -30,6 +32,12 @@ def parse_args():
         parser.error("--phase adapt/finetune requires --checkpoint from the preceding mjlab phase")
     if args.resume and args.checkpoint is None:
         parser.error("--resume requires --checkpoint")
+    if args.warm_start and args.checkpoint is None:
+        parser.error("--warm-start requires --checkpoint")
+    if args.resume and (args.warm_start or args.learning_rate is not None):
+        parser.error("--resume cannot reset weights/learning rate; use --warm-start")
+    if args.learning_rate is not None and not 0 < args.learning_rate < 1:
+        parser.error("--learning-rate must be between zero and one")
     if args.checkpoint is not None and not args.checkpoint.is_file():
         parser.error(f"Checkpoint does not exist: {args.checkpoint}")
     if min(args.num_envs, args.iterations, args.steps_per_env, args.minibatches, args.save_interval) <= 0:
@@ -42,6 +50,7 @@ def parse_args():
 def main():
     args = parse_args()
     import torch
+    import yaml
     from mjlab.envs import ManagerBasedRlEnv
     from mjlab.rl import RslRlVecEnvWrapper
     from gentle_mjlab.env_cfg import make_env_cfg
@@ -61,6 +70,8 @@ def main():
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device))
     try:
         agent = runner_config(args.phase, args.iterations, args.steps_per_env, args.minibatches)
+        if args.learning_rate is not None:
+            agent["algorithm"]["learning_rate"] = args.learning_rate
         agent["save_interval"], agent["seed"] = args.save_interval, args.seed
         runner = SettleRunner(env, agent, str(log_dir), args.device)
         if args.checkpoint:
@@ -70,16 +81,25 @@ def main():
             if checkpoint["joint_names"] != list(env.unwrapped.scene["robot"].joint_names):
                 raise ValueError("Checkpoint joint order differs from this model")
             previous = checkpoint["settle_phase"]
-            expected = args.phase if args.resume else {"adapt": "train", "finetune": "adapt"}.get(args.phase)
+            expected = args.phase if (args.resume or args.warm_start) else {"adapt": "train", "finetune": "adapt"}.get(args.phase)
             if previous != expected:
                 raise ValueError(f"Expected a {expected!r} checkpoint, received {previous!r}")
             if args.resume:
+                saved_task = args.checkpoint.parent / "task.yaml"
+                if not saved_task.is_file() or yaml.safe_load(saved_task.read_text()) != yaml.safe_load(SOURCE_CONFIG.read_text()):
+                    raise ValueError("Full resume requires the unchanged task.yaml beside the checkpoint; use --warm-start after task changes")
                 runner.load(str(args.checkpoint), map_location=args.device)
                 term = env.unwrapped.command_manager.get_term("settle")
                 term.cfg.curriculum_steps = checkpoint["curriculum_steps"]
                 term.task.step_schedule(env.unwrapped.common_step_counter / max(term.cfg.curriculum_steps, 1))
             else:
                 runner.alg.load(checkpoint, {"actor": True, "critic": True}, strict=True)
+                if args.warm_start:
+                    # Mature weights changing rewards should not silently
+                    # restart the gentle-load curriculum from its beginning.
+                    term = env.unwrapped.command_manager.get_term("settle")
+                    term.cfg.curriculum_steps = 1
+                    term.task.step_schedule(1.)
         runner.learn(args.iterations, init_at_random_ep_len=False)
         final = log_dir / "checkpoint_final.pt"
         runner.save(str(final))

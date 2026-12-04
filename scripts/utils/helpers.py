@@ -103,6 +103,8 @@ import active_adaptation as aa
 
 def make_env_policy(cfg: DictConfig):
     OmegaConf.set_struct(cfg, False)
+    if cfg.get("resume", False) and cfg.checkpoint_path is None:
+        raise ValueError("resume=true requires checkpoint_path")
     from active_adaptation.envs import SimpleEnv
     from torchrl.envs.transforms import TransformedEnv, Compose, InitTracker, VecNorm, StepCounter
     aa.print("import SimpleEnv done")
@@ -124,6 +126,13 @@ def make_env_policy(cfg: DictConfig):
 
     from active_adaptation.utils.observation_contract import validate_settle_checkpoint
     validate_settle_checkpoint(cfg.task, state_dict)
+    if cfg.get("resume", False):
+        saved = state_dict.get("cfg", {}).get("task", {})
+        for key in ("command", "observation", "reward"):
+            if saved.get(key) != OmegaConf.to_container(cfg.task[key], resolve=True):
+                raise ValueError(f"Cannot resume with changed {key}; use resume=false for a reward/velocity migration")
+        if "training_state" not in state_dict:
+            raise ValueError("Legacy checkpoint has no training_state; use resume=false to warm start")
     
     policy_in_keys = cfg.algo.get("in_keys", ["policy", "priv"])
 
@@ -177,7 +186,8 @@ def make_env_policy(cfg: DictConfig):
     
     if "policy" in state_dict.keys():
         print(colored("[Info]: Load policy from checkpoint.", "green"))
-        policy.load_state_dict(state_dict["policy"])
+        policy.load_state_dict(state_dict["policy"], resume=cfg.get("resume", False))
+    policy.restored_training_state = state_dict.get("training_state") if cfg.get("resume", False) else None
     
     if cfg.checkpoint_path is not None:
         policy.broadcast_parameters([vecnorm])
@@ -235,6 +245,10 @@ def _force_reference_snapshot(base_env, env_index: int | None = None):
     else:
         result["limit"] = float("nan")
     if getattr(command, "threshold_following", False):
+        result["hand_pos_start"] = command.asset.data.body_pos_w[env_index, command.force_apply_idx_asset].detach().float().cpu().numpy().copy()
+        result["velocity_point"] = "link" if getattr(command, "link_velocity_tracking", False) else "legacy_com"
+        result["nominal_b"] = command.nominal_hand_b[env_index].detach().float().cpu().numpy().copy()
+        result["reference_displacement_b"] = (command.force_keypoint_b-command.nominal_hand_b)[env_index].detach().float().cpu().numpy().copy()
         for key, attr in [("hand_pos_ref", "force_keypoint_w"),
                           ("hand_vel_ref", "force_keypoint_vel_w"),
                           ("hand_drive", "force_drive_w")]:
@@ -297,9 +311,19 @@ def _force_snapshot(base_env, env_index: int | None = None, reference=None):
     if reference is not None and "hand_pos_ref" in reference:
         snap.update({key: reference[key] for key in ["hand_pos_ref", "hand_vel_ref", "hand_drive"]})
         snap["hand_pos_actual"] = positions.copy()
-        snap["hand_vel_actual"] = command.asset.data.body_lin_vel_w[env_index, indices].detach().float().cpu().numpy().copy()
+        data = command.asset.data
+        velocity = command.point_velocity_w() if hasattr(command, "point_velocity_w") else data.body_lin_vel_w
+        snap["hand_vel_actual"] = velocity[env_index, indices].detach().float().cpu().numpy().copy()
+        snap["hand_vel_com"] = data.body_lin_vel_w[env_index, indices].detach().float().cpu().numpy().copy()
+        snap["hand_vel_link"] = getattr(data, "body_link_lin_vel_w", velocity)[env_index, indices].detach().float().cpu().numpy().copy()
+        if "hand_pos_start" in reference:
+            snap["hand_vel_fd"] = (positions - reference["hand_pos_start"]) / base_env.step_dt
+            snap["velocity_point"] = reference["velocity_point"]
+            snap["hand_displacement_b"] = command._current_hand_b()[env_index].detach().float().cpu().numpy() - reference["nominal_b"]
+            snap["hand_displacement_ref_b"] = reference["reference_displacement_b"]
     if getattr(command, "eval_force_schedule", None) is not None:
-        snap["root_velocity"] = command.asset.data.root_lin_vel_w[env_index].detach().float().cpu().numpy()
+        velocity = command.root_velocity_w() if hasattr(command, "root_velocity_w") else command.asset.data.root_lin_vel_w
+        snap["root_velocity"] = velocity[env_index].detach().float().cpu().numpy()
         snap["root_velocity_ref"] = command.root_vel_ref_w[env_index].detach().float().cpu().numpy()
     return snap
 
@@ -504,6 +528,15 @@ def _force_record_rows(snap, step: int, step_dt: float, physics_dt: float):
                                       ("f_drive_ref", "hand_drive", "N")]:
                 row.update({f"{label}_{axis}_{unit}": float(value)
                             for axis, value in zip("xyz", snap[key][m])})
+            for key in ("hand_vel_com", "hand_vel_link", "hand_vel_fd"):
+                if key in snap:
+                    row.update({f"{key}_{axis}_m_s": float(value) for axis, value in zip("xyz", snap[key][m])})
+            row["hand_velocity_point"] = snap.get("velocity_point", "legacy_com")
+            row["hand_velocity_reference_kind"] = "reference_position_control_difference"
+            row["hand_velocity_sample_time_s"] = round(interval_end, 6)
+            for key in ("hand_displacement_b", "hand_displacement_ref_b"):
+                if key in snap:
+                    row.update({f"{key}_{axis}_m": float(value) for axis,value in zip("xyz",snap[key][m])})
             row["hand_position_error_m"] = float(np.linalg.norm(snap["hand_pos_actual"][m] - snap["hand_pos_ref"][m]))
             row["hand_velocity_error_m_s"] = float(np.linalg.norm(snap["hand_vel_actual"][m] - snap["hand_vel_ref"][m]))
         rows.append(row)
@@ -530,14 +563,14 @@ def _following_reference_snapshot(command):
 def _following_motion_fields(command, env_index, velocity_reference, reference=None):
     """Physical replay diagnostics using the command held during this step."""
     data = command.asset.data
-    speed = data.root_lin_vel_w[env_index, :2]
+    speed = command.root_velocity_w()[env_index, :2]
     target = velocity_reference[:2]
     target_speed = float(target.norm())
     error = float((speed - target).norm())
     progress = float((speed * target).sum() / target.square().sum().clamp_min(1e-6))
     moving = target_speed > command.moving_speed_threshold
     contact = command.contact_sensor.data.current_contact_time[env_index, command.foot_sensor_ids] > 0
-    foot_speed = data.body_lin_vel_w[env_index, command.foot_asset_ids, :2].norm(dim=-1)
+    foot_speed = command.point_velocity_w()[env_index, command.foot_asset_ids, :2].norm(dim=-1)
     result = dict(
         moving_target=int(moving), target_speed_xy_m_s=target_speed,
         actual_speed_xy_m_s=float(speed.norm()), velocity_error_xy_m_s=error,
@@ -629,6 +662,7 @@ def evaluate(
     torch.compiler.cudagraph_mark_step_begin()
     with set_exploration_type(exploration_type):
         for i in tqdm(range(env.max_episode_length), miniters=10):
+            root_start = command.asset.data.root_pos_w.detach().clone() if settle_replay else None
             motion_reference = command.root_vel_ref_w.detach().clone() if settle_replay else None
             following_reference = (_following_reference_snapshot(command)
                                    if settle_replay and getattr(command, "threshold_following", False) else None)
@@ -655,7 +689,9 @@ def evaluate(
                            truncated=int(tensordict["next", "truncated"][index].any()))
                 for label, tensor, unit in [
                     ("root_pos", data.root_pos_w, "m"),
-                    ("root_vel", data.root_lin_vel_w, "m_s"),
+                    ("root_vel", command.root_velocity_w(), "m_s"),
+                    ("root_vel_com", data.root_lin_vel_w, "m_s"),
+                    ("root_vel_fd", (data.root_pos_w-root_start)/env.step_dt, "m_s"),
                     ("root_vel_ref", motion_reference, "m_s"),
                     ("root_ang_vel", data.root_ang_vel_w, "rad_s"),
                 ]:
@@ -663,6 +699,7 @@ def evaluate(
                     row.update({f"{label}_{axis}_{unit}": float(value)
                                 for axis, value in zip("xyz", values)})
                 q = data.root_quat_w[index].detach().float().cpu().numpy()
+                row["root_velocity_point"] = "link" if getattr(command, "link_velocity_tracking", False) else "legacy_com"
                 row["root_yaw_rad"] = float(np.arctan2(2 * (q[0] * q[3] + q[1] * q[2]),
                                                         1 - 2 * (q[2] ** 2 + q[3] ** 2)))
                 if getattr(command, "following_rewards", False):

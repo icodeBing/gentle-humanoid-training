@@ -73,28 +73,78 @@ def draw_forces(visualizer, task, robot):
 
 
 class ReplayLog:
+    VECTORS = ("f_applied", "f_expected", "f_interact", "f_drive_ref", "hand_pos_actual", "hand_pos_ref",
+               "hand_vel_actual", "hand_vel_ref", "hand_vel_com", "hand_vel_fd", "hand_displacement_b", "hand_displacement_ref_b")
+
     def __init__(self, path):
         self.file = Path(path).open("w", newline="")
-        self.writer = csv.DictWriter(self.file, fieldnames=[
+        fields = [
             "time_s", "body", "fx_N", "fy_N", "fz_N", "norm_N", "safe_N",
             "root_x_m", "root_y_m", "root_z_m", "vx_m_s", "vy_m_s",
             "ref_vx_m_s", "ref_vy_m_s", "reward", "terminated", "truncated",
-        ])
+            "hand_velocity_point", "hand_position_error_m", "hand_velocity_error_m_s",
+            "applied_expected_error_N", "root_vx_fd_m_s", "root_vy_fd_m_s",
+        ]
+        fields += [f"{key}_{axis}_{'N' if key.startswith('f_') else 'm_s' if key.startswith('hand_vel') else 'm'}"
+                   for key in self.VECTORS for axis in "xyz"]
+        self.writer = csv.DictWriter(self.file, fieldnames=fields)
         self.writer.writeheader()
 
-    def write(self, time_s, task, robot, reference, reward, terminated, truncated):
+    @staticmethod
+    def capture(task):
+        return {key: value.detach().clone() for key, value in dict(
+            position=task.force_keypoint_w, velocity=task.force_keypoint_vel_w,
+            expected=task.force_expected_w, interact=task.force_interact_w, drive=task.force_drive_w,
+            target_b=task.force_keypoint_b, nominal_b=task.nominal_hand_b, safe=task.safe_force_limit,
+            point_start=task.asset.data.body_pos_w[:, task.force_apply_idx_asset],
+            root_start=task.asset.data.root_pos_w).items()}
+
+    def write(self, time_s, task, robot, reference, reward, terminated, truncated, reference_state=None):
         forces = task.force_applied_w[0].detach().cpu().numpy()
         position = robot.data.root_link_pos_w[0].detach().cpu().tolist()
         velocity = robot.data.root_link_lin_vel_w[0].detach().cpu().tolist()
         target = reference[0].detach().cpu().tolist()
-        safe = float(task.safe_force_limit[0, 0])
+        held = reference_state
+        safe = float((held['safe'] if held else task.safe_force_limit)[0, 0])
+        ids = task.force_apply_idx_asset
+        points = task.asset.data.body_pos_w[:, ids]
+        velocities = task.point_velocity_w()[:, ids]
+        data = task.asset.data
+        com_velocity = getattr(data, 'body_com_lin_vel_w', data.body_lin_vel_w)[:, ids]
+        pos_ref = held['position'] if held else task._reward_value('hand_position', task.force_keypoint_w)
+        vel_ref = held['velocity'] if held else task._reward_value('hand_velocity', task.force_keypoint_vel_w)
+        expected = held['expected'] if held else task._reward_value('expected', task.force_expected_w)
+        nominal = held['nominal_b'] if held else task.nominal_hand_b
+        target_b = held['target_b'] if held else task._reward_value('hand_position_b', task.force_keypoint_b)
+        actual_delta = task._current_hand_b() - nominal
+        target_delta = target_b - nominal
+        nan = np.full(3, np.nan)
+        root_fd = ((data.root_pos_w - held['root_start']) / task.env.step_dt)[0].cpu().numpy() if held else nan
         names = [robot.body_names[i] for i in task.force_apply_idx_asset.tolist()]
-        for name, f in zip(names, forces):
-            self.writer.writerow(dict(time_s=time_s, body=name, fx_N=float(f[0]), fy_N=float(f[1]),
+        for i, (name, f) in enumerate(zip(names, forces)):
+            row = dict(time_s=time_s, body=name, fx_N=float(f[0]), fy_N=float(f[1]),
                 fz_N=float(f[2]), norm_N=float(np.linalg.norm(f)), safe_N=safe,
                 root_x_m=position[0], root_y_m=position[1], root_z_m=position[2],
                 vx_m_s=velocity[0], vy_m_s=velocity[1], ref_vx_m_s=target[0], ref_vy_m_s=target[1],
-                reward=reward, terminated=terminated, truncated=truncated))
+                reward=reward, terminated=terminated, truncated=truncated,
+                hand_velocity_point='link' if getattr(task, 'link_velocity_tracking', False) else 'legacy',
+                hand_position_error_m=float((points-pos_ref)[0,i].norm()),
+                hand_velocity_error_m_s=float((velocities-vel_ref)[0,i].norm()),
+                applied_expected_error_N=float((task.force_applied_w-expected)[0,i].norm()),
+                root_vx_fd_m_s=float(root_fd[0]), root_vy_fd_m_s=float(root_fd[1]))
+            vectors = dict(f_applied=task.force_applied_w, f_expected=expected,
+                f_interact=held['interact'] if held else task.force_interact_w,
+                f_drive_ref=held['drive'] if held else task.force_drive_w,
+                hand_pos_actual=points, hand_pos_ref=pos_ref,
+                hand_vel_actual=velocities, hand_vel_ref=vel_ref, hand_vel_com=com_velocity,
+                hand_displacement_b=actual_delta, hand_displacement_ref_b=target_delta)
+            for key, values in vectors.items():
+                unit = 'N' if key.startswith('f_') else 'm_s' if key.startswith('hand_vel') else 'm'
+                for axis, value in zip('xyz', values[0,i].detach().cpu().tolist()):
+                    row[f'{key}_{axis}_{unit}'] = value
+            fd = ((points-held['point_start'])/task.env.step_dt)[0,i].cpu().numpy() if held else nan
+            row.update({f'hand_vel_fd_{axis}_m_s': float(value) for axis,value in zip('xyz',fd)})
+            self.writer.writerow(row)
 
     def close(self):
         self.file.close()

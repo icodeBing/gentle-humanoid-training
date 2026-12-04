@@ -27,6 +27,17 @@ def port_command(**kwargs):
 
 
 class MjlabEquationTests(unittest.TestCase):
+    def test_focused_rewards_are_identical_to_source_for_correct_frozen_reverse(self):
+        source,port=port_command(magnitude=10.)
+        for c in [source,port]:
+            c.threshold_following=c.focused_tracking=c.link_velocity_tracking=True
+            c.active_position_sigma,c.active_velocity_sigma,c.displacement_scale_floor=.02,.15,.01
+            c.before_update();c.force_keypoint_b.zero_();c.force_keypoint_b[0,5,0]=.03
+            c.step(0)
+        for gain in [1,0,-1]:
+            for c in [source,port]:c.asset.data.body_pos_w[0,5,0]=gain*.03
+            for method in ['active_point_position','active_point_velocity','active_point_displacement_error']:
+                for a,b in zip(getattr(source,method)(),getattr(port,method)()):torch.testing.assert_close(a,b)
     def test_student_has_no_velocity_input_but_teacher_and_reward_do(self):
         _, c = port_command(magnitude=25.)
         c.threshold_following = True

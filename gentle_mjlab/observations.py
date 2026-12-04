@@ -7,6 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
+SETTLE_TASK_REVISION = 2  # link-origin velocity + focused upper-body rewards
 
 
 class Proprioception:

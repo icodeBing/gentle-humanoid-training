@@ -160,19 +160,24 @@ class projected_gravity_history(Observation):
         return transform.repeat(len(self.history_steps))
 
 class root_linvel_b(Observation):
-    def __init__(self, env, yaw_only: bool=False, ema: float=1.0):
+    def __init__(self, env, yaw_only: bool=False, ema: float=1.0, reference_point: str="com"):
         super().__init__(env)
         self.asset: Articulation = self.env.scene["robot"]
         self.yaw_only = yaw_only
         self.linvel_w = torch.zeros(self.num_envs, 3, device=self.device)
         self._ema = ema
+        if reference_point not in {"com", "link"}:
+            raise ValueError("reference_point must be com or link")
+        self.reference_point = reference_point
 
     def reset(self, env_ids: torch.Tensor):
         super().reset(env_ids)
         self.linvel_w[env_ids] = 0.0
 
     def post_step(self, substep: int):
-        self.linvel_w.mul_(1 - self._ema).add_(self.asset.data.root_lin_vel_w * self._ema)
+        velocity = (self.asset.data.root_link_lin_vel_w if self.reference_point == "link"
+                    else self.asset.data.root_lin_vel_w)
+        self.linvel_w.mul_(1 - self._ema).add_(velocity * self._ema)
     
     def compute(self) -> torch.Tensor:
         if self.yaw_only:
@@ -202,24 +207,32 @@ class root_linvel_b(Observation):
 class root_linvel_history(Observation):
     """Short proprioceptive history of root linear velocity in body frame."""
 
-    def __init__(self, env, history_steps: list[int] = [0, 1, 2, 3, 4], noise_std: float = 0.0):
+    def __init__(self, env, history_steps: list[int] = [0, 1, 2, 3, 4], noise_std: float = 0.0, reference_point: str = "com"):
         super().__init__(env)
         self.asset: Articulation = self.env.scene["robot"]
         self.history_steps = history_steps
         self.noise_std = max(float(noise_std), 0.0)
+        if reference_point not in {"com", "link"}:
+            raise ValueError("reference_point must be com or link")
+        self.reference_point = reference_point
         self.buffer = torch.zeros(self.num_envs, max(history_steps) + 1, 3, device=self.device)
         self.update()
 
     def reset(self, env_ids):
-        value = self.asset.data.root_lin_vel_b[env_ids]
+        value = self._velocity()[env_ids]
         self.buffer[env_ids] = value.unsqueeze(1).expand(-1, self.buffer.shape[1], -1)
 
     def update(self):
-        value = self.asset.data.root_lin_vel_b
+        value = self._velocity()
         if self.noise_std:
             value = random_noise(value, self.noise_std)
         self.buffer = self.buffer.roll(1, dims=1)
         self.buffer[:, 0] = value
+
+    def _velocity(self):
+        if self.reference_point == "link":
+            return quat_apply_inverse(self.asset.data.root_quat_w, self.asset.data.root_link_lin_vel_w)
+        return self.asset.data.root_lin_vel_b
 
     def compute(self):
         return self.buffer[:, self.history_steps].reshape(self.num_envs, -1)

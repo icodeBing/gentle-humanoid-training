@@ -10,7 +10,7 @@ from rsl_rl.models import MLPModel
 from rsl_rl.modules import EmpiricalNormalization, MLP
 from mjlab.rl import MjlabOnPolicyRunner, RslRlOnPolicyRunnerCfg
 
-from .observations import SETTLE_SCHEMA
+from .observations import SETTLE_SCHEMA, SETTLE_TASK_REVISION
 
 
 class SettleActor(MLPModel):
@@ -72,7 +72,7 @@ class ExportedStudent(nn.Module):
 class SettlePPO(PPO):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.estimator_optimizer = torch.optim.Adam(self._raw_actor.estimator.parameters(), lr=5.e-4)
+        self.estimator_optimizer = torch.optim.Adam(self._raw_actor.estimator.parameters(), lr=self.learning_rate)
         if self._raw_actor.phase == "adapt":
             for name, param in self._raw_actor.named_parameters():
                 param.requires_grad_(name.startswith("estimator."))
@@ -96,10 +96,15 @@ class SettlePPO(PPO):
             loss_value /= max(count, 1)
         if actor.phase == "adapt":
             self.storage.clear()
-            return {"adaptation": loss_value}
+            return {"adaptation": loss_value, **self._tracking_diagnostics()}
         result = super().update()
         result["adaptation"] = loss_value
+        result.update(self._tracking_diagnostics())
         return result
+
+    def _tracking_diagnostics(self):
+        provider = getattr(self, "settle_diagnostics", None)
+        return provider() if provider is not None else {}
 
     def process_env_step(self, obs, rewards, dones, extras):
         if self._raw_actor.phase != "train":
@@ -112,6 +117,7 @@ class SettlePPO(PPO):
         state["estimator_optimizer_state_dict"] = self.estimator_optimizer.state_dict()
         state["settle_phase"] = self._raw_actor.phase
         state["settle_schema"] = SETTLE_SCHEMA
+        state["settle_task_revision"] = SETTLE_TASK_REVISION
         return state
 
     def load(self, loaded_dict, load_cfg=None, strict=True):
@@ -120,10 +126,20 @@ class SettlePPO(PPO):
                 "Expected SETTLE schema 2 (student without root linear velocity). "
                 "Schema 1/Isaac checkpoints are incompatible; retrain teacher -> adapt -> finetune."
             )
+        restore_optimizers = load_cfg is None or load_cfg.get("optimizer", False)
+        if restore_optimizers:
+            if loaded_dict.get("settle_phase") != self._raw_actor.phase:
+                raise ValueError("Full resume requires the same phase")
+            if loaded_dict.get("settle_task_revision") != SETTLE_TASK_REVISION:
+                raise ValueError("Task/reward revision changed; use --warm-start, not --resume")
+            if "estimator_optimizer_state_dict" not in loaded_dict:
+                raise ValueError("Cannot resume without the estimator optimizer state")
         result = super().load(loaded_dict, load_cfg, strict)
         if load_cfg is None or load_cfg.get("optimizer", False):
             if "estimator_optimizer_state_dict" in loaded_dict:
                 self.estimator_optimizer.load_state_dict(loaded_dict["estimator_optimizer_state_dict"])
+        if restore_optimizers:
+            self.learning_rate = self.optimizer.param_groups[0]["lr"]
         return result
 
 
@@ -149,11 +165,18 @@ def runner_config(phase="train", iterations=30_000, steps=32, minibatches=8):
 
 
 class SettleRunner(MjlabOnPolicyRunner):
+    def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
+        super().__init__(env, train_cfg, log_dir, device)
+        self.alg.settle_diagnostics = env.unwrapped.command_manager.get_term("settle").task.tracking_diagnostics
+
     def save(self, path, infos=None):
         # Avoid the stock flat-MLP ONNX exporter: this actor has an encoder.
         model = self.alg.save()
-        model.update(iter=self.current_learning_iteration,
+        # RSL stores the last zero-based index during learn(); resume must
+        # start at the next update, including the final explicit save.
+        model.update(iter=self.current_learning_iteration + 1,
                      infos={**(infos or {}), "env_state": {"common_step_counter": self.env.unwrapped.common_step_counter}},
-                     settle_schema=SETTLE_SCHEMA, joint_names=list(self.env.unwrapped.scene["robot"].joint_names),
+                     settle_schema=SETTLE_SCHEMA, settle_task_revision=SETTLE_TASK_REVISION,
+                     joint_names=list(self.env.unwrapped.scene["robot"].joint_names),
                      curriculum_steps=self.env.unwrapped.command_manager.get_term("settle").cfg.curriculum_steps)
         torch.save(model, path)

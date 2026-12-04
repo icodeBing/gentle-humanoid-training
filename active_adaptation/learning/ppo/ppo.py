@@ -244,6 +244,8 @@ class PPOPolicy(TensorDictModuleBase):
         if not hasattr(self, "current_lr"):
             self.current_lr = self.cfg.lr
         
+        # Also synchronize before the warmup early return (not just logging).
+        self._set_actor_lr(self.current_lr)
         if self.progress < 0.1:
             return
 
@@ -260,9 +262,12 @@ class PPOPolicy(TensorDictModuleBase):
 
         self.current_lr = new_lr
 
+        self._set_actor_lr(self.current_lr)
+
+    def _set_actor_lr(self, learning_rate):
         for opt in (self.opt_teacher, self.opt_student):
             for param_group in opt.param_groups:
-                param_group["lr"] = self.current_lr
+                param_group["lr"] = learning_rate
 
     def make_tensordict_primer(self):
         return None
@@ -303,6 +308,10 @@ class PPOPolicy(TensorDictModuleBase):
             info = self.train_estimator(td)
         self.num_updates += 1
         self.broadcast_parameters(extra_modules=[vecnorm])
+        info["lr/teacher_actual"] = self.opt_teacher.param_groups[0]["lr"]
+        info["lr/student_actual"] = self.opt_student.param_groups[0]["lr"]
+        info["lr/critic_actual"] = self.opt_critic.param_groups[0]["lr"]
+        info["lr/estimator_actual"] = self.opt_estimator.param_groups[0]["lr"]
         return info
 
     def _ppo_update(self, td, update_func: callable = None):
@@ -532,6 +541,8 @@ class PPOPolicy(TensorDictModuleBase):
                 state[n] = m.state_dict()
 
         state["last_phase"] = self.cfg.phase
+        state["optimizers"] = {name: getattr(self, name).state_dict() for name in (
+            "opt_teacher", "opt_student", "opt_critic", "opt_estimator")}
 
         state["_meta"] = {
             "current_lr": getattr(self, "current_lr", self.cfg.lr),
@@ -544,7 +555,14 @@ class PPOPolicy(TensorDictModuleBase):
 
         return state
 
-    def load_state_dict(self, state_dict, strict=True):
+    def load_state_dict(self, state_dict, strict=True, resume=False):
+        last_phase = state_dict.get("last_phase", "train")
+        if resume and last_phase != self.cfg.phase:
+            raise ValueError("resume requires the same phase; use a weights-only phase transition")
+        if resume and "optimizers" not in state_dict:
+            raise ValueError("Legacy checkpoint has no optimizer states. Use resume=false to warm start with an explicit learning rate.")
+        if resume and self.cfg.load_noise_scale is not None:
+            raise ValueError("Cannot reset action noise during resume; use a weights-only warm start")
         for n, m in self.named_children():
             try:
                 if isinstance(m, DDP):
@@ -556,20 +574,24 @@ class PPOPolicy(TensorDictModuleBase):
                     raise RuntimeError(f"Failed to load {n}; checkpoint/network layouts must match") from e
                 warnings.warn(f"Failed to load {n}: {e}")
 
-        last_phase = state_dict.get("last_phase", "train")
-
         # Initialize student actor from teacher if starting from a 'train' phase checkpoint
-        if last_phase == "train":
+        if last_phase == "train" and self.cfg.phase == "adapt":
             warnings.warn("Last phase was 'train'. Performing a hard copy from `actor_teacher` to `actor_student`.")
             self.hard_copy_(self.actor_teacher, self.actor_student)
 
         meta = state_dict.get("_meta", {})
-        if state_dict["last_phase"] == self.cfg.phase:
+        if resume:
+            for name in ("opt_teacher", "opt_student", "opt_critic", "opt_estimator"):
+                getattr(self, name).load_state_dict(state_dict["optimizers"][name])
             self.current_lr   = meta.get("current_lr", getattr(self, "current_lr", self.cfg.lr))
             self.entropy_coef = meta.get("entropy_coef", self.entropy_coef)
             self.reg_lambda   = meta.get("reg_lambda", self.reg_lambda)
             self.progress     = meta.get("progress", self.progress)
             self.num_updates  = meta.get("num_updates", self.num_updates)
+            # Saved Adam rates are authoritative. Never restore only a scalar.
+            active = self.opt_student if self.cfg.phase != "train" else self.opt_teacher
+            self.current_lr = active.param_groups[0]["lr"]
+            self._set_actor_lr(self.current_lr)
 
     @staticmethod
     def soft_copy_(src_module: nn.Module, dst_module: nn.Module, tau: float):

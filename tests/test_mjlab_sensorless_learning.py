@@ -11,7 +11,7 @@ from tensordict import TensorDict
 from rsl_rl.models import MLPModel
 from rsl_rl.modules import EmpiricalNormalization, MLP
 
-from gentle_mjlab.observations import SETTLE_SCHEMA
+from gentle_mjlab.observations import SETTLE_SCHEMA, SETTLE_TASK_REVISION
 
 
 scope = dict(torch=torch, nn=nn, deepcopy=deepcopy, MLPModel=MLPModel,
@@ -26,6 +26,37 @@ ExportedStudent = scope['ExportedStudent']
 
 
 class MjlabSensorlessLearningTests(unittest.TestCase):
+    def test_resume_restores_both_real_adam_optimizers_and_revision_guards(self):
+        from types import SimpleNamespace
+        from rsl_rl.algorithms import PPO
+        tree_class=next(n for n in tree.body if isinstance(n,ast.ClassDef) and n.name=='SettlePPO')
+        selected=[n for n in tree_class.body if isinstance(n,ast.FunctionDef) and n.name in {'save','load'}]
+        cls=ast.ClassDef(name='SettlePPO',bases=[ast.Name(id='PPO',ctx=ast.Load())],keywords=[],body=selected,decorator_list=[])
+        ns=dict(PPO=PPO,SETTLE_SCHEMA=SETTLE_SCHEMA,SETTLE_TASK_REVISION=SETTLE_TASK_REVISION)
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[cls],type_ignores=[])),str(source),'exec'),ns)
+        def algorithm():
+            a=ns['SettlePPO'].__new__(ns['SettlePPO'])
+            a._raw_actor=nn.Linear(2,2);a._raw_actor.phase='train';a._raw_critic=nn.Linear(2,1)
+            a.optimizer=torch.optim.Adam([*a._raw_actor.parameters(),*a._raw_critic.parameters()],lr=1e-5)
+            a.estimator_optimizer=torch.optim.Adam(a._raw_actor.parameters(),lr=2e-5)
+            a.rnd=None;a.learning_rate=.0005
+            return a
+        a=algorithm()
+        for opt in [a.optimizer,a.estimator_optimizer]:
+            opt.zero_grad()
+            for group in opt.param_groups:
+                for param in group['params']:param.grad=torch.ones_like(param)
+            opt.step()
+        state=deepcopy(a.save());b=algorithm()
+        b.load(state,None,True)
+        self.assertEqual(b.learning_rate,1e-5)
+        self.assertEqual(b.estimator_optimizer.param_groups[0]['lr'],2e-5)
+        torch.testing.assert_close(next(iter(a.estimator_optimizer.state.values()))['exp_avg'],
+                                   next(iter(b.estimator_optimizer.state.values()))['exp_avg'])
+        state.pop('settle_task_revision')
+        with self.assertRaisesRegex(ValueError,'revision'):b.load(state,None,True)
+        b.load(state,{'actor':True,'critic':True},True)
+
     def test_three_phases_privileged_boundary_and_student_export(self):
         torch.set_num_threads(1)
         obs = TensorDict({'policy': torch.randn(2, 326), 'priv': torch.randn(2, 487)}, [2])
