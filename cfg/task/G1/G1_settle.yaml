@@ -110,6 +110,11 @@ reward:
     stand_height: {weight: 2.0}
     stand_upright: {weight: 2.0}
     stand_lower_body: {weight: 0.5}
+    # Keep these terms in the existing reward group to preserve critic shape.
+    settle_hip_stance: {weight: 0.5, yaw_tolerance_deg: 8.0, roll_tolerance_deg: 6.0}
+    settle_foot_heading: {weight: 0.5, tolerance_deg: 10.0, nominal_toe_out_deg: 0.0}
+    settle_torso_stability: {weight: 0.4, roll_tolerance_deg: 4.0, standing_pitch_tolerance_deg: 4.0, moving_pitch_tolerance_deg: 7.0}
+    settle_leg_target_rate: {weight: 0.3, tolerance_rad_s: 8.0, scale_rad_s: 20.0}
     body_yield_velocity: {weight: 6.0}
     body_velocity_error: {weight: 1.0}
     body_rest_velocity: {weight: 1.0}
