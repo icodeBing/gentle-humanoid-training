@@ -1,4 +1,4 @@
-"""Replay native SETTLE mjlab checkpoints, with headless MP4 and force logs."""
+"""Replay native SETTLE mjlab checkpoints, with headless MP4, force and gait logs."""
 
 import argparse
 from copy import copy
@@ -76,6 +76,7 @@ def main():
     from mjlab.envs import ManagerBasedRlEnv
     from gentle_mjlab.env_cfg import make_env_cfg
     from gentle_mjlab.learning import SettleActor, runner_config
+    from gentle_mjlab.gait_recording import GaitLog
     from gentle_mjlab.replay import (ReplayLog, VideoWriter, checkpoint_phase, configure_load,
                                     draw_forces, frame_count, hud_lines, policy_input)
     from gentle_mjlab.task import SOURCE_CONFIG
@@ -111,12 +112,12 @@ def main():
     output = args.output_dir or Path("outputs/mjlab/replay") / f"{datetime.now():%Y%m%d_%H%M%S_%f}-{phase}"
     output.mkdir(parents=True, exist_ok=True)
     # Never silently replace a previous recording/log in an explicit directory.
-    for filename in ("forces.csv", "replay.mp4", "summary.json", "args.json"):
+    for filename in ("forces.csv", "gait.csv", "gait.json", "replay.mp4", "summary.json", "args.json"):
         if (output / filename).exists():
             raise FileExistsError(f"Replay output already exists: {output / filename}; choose a new --output-dir")
     (output / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
     env = ReplayEnv(cfg, device=args.device, render_mode="rgb_array" if args.video else None)
-    video = log = window = None
+    video = log = gait = window = None
     steps = 0
     terminated = truncated = False
     reward_sum = 0.
@@ -143,6 +144,8 @@ def main():
         print(f"[Replay] phase={phase} ({'teacher' if phase == 'train' else 'student'}), bodies={names}")
         print(f"[Replay] output={output.resolve()}; stop at first fall; action sampling disabled")
         log = ReplayLog(output / "forces.csv")
+        gait = GaitLog(output / "gait.csv", env, source=dict(
+            phase=phase, checkpoint=str(args.checkpoint.resolve()), seed=args.seed))
         if args.video:
             video = VideoWriter(output / "replay.mp4", args.width, args.height, 1. / env.step_dt)
         if args.play:
@@ -159,6 +162,7 @@ def main():
                 reference = c.root_vel_ref_w.clone()
                 reference_state = log.capture(c)
                 action = actor(policy_input(obs, phase), stochastic_output=False)
+                gait.begin_step()
                 obs, reward, terminations, timeouts, _ = env.step(action)
                 if not all(torch.isfinite(v).all() for v in obs.values()) or not torch.isfinite(reward).all():
                     raise FloatingPointError("Non-finite replay observations/reward")
@@ -167,6 +171,7 @@ def main():
                 elapsed = steps * env.step_dt
                 reward_sum += float(reward[0])
                 log.write(elapsed, c, robot, reference, float(reward[0]), terminated, truncated, reference_state)
+                gait.write(step, terminated, truncated)
                 if video:
                     frame = env.render()
                     text = hud_lines(elapsed, phase, c, robot, reference) if args.show_force else None
@@ -197,16 +202,19 @@ def main():
             video.close()
         if log:
             log.close()
+        if gait:
+            gait.close()
         env.close()
     summary = dict(phase=phase, checkpoint=str(args.checkpoint.resolve()), steps=steps,
         duration_s=steps * env.step_dt, stop_reason=stop_reason, terminated=terminated,
         truncated=truncated, reward_sum=reward_sum, seed=args.seed,
-        video_frames=video.frames if video else 0)
+        video_frames=video.frames if video else 0, gait_rows=gait.rows if gait else 0)
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if video:
         print(f"Video: {(output / 'replay.mp4').resolve()}")
     print(f"Force log: {(output / 'forces.csv').resolve()}")
+    print(f"Gait log: {(output / 'gait.csv').resolve()}")
 
 
 if __name__ == "__main__":

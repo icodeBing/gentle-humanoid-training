@@ -184,9 +184,41 @@ python scripts/eval_mjlab.py \
 
 - `replay.mp4`：仅 `--video` 时生成，默认 1280×720、50 fps。相机从正面观察全身，距离 2.8 m、俯视 20°、方位角 180°（已用 G1 MJCF 渲染确认面部、胸前和膝盖可见），跟随机器人移动，给顶部 HUD 留出空间。`--show-force` 显示刚体质心处的实际外力箭头、世界合力和身体速度/参考速度 HUD。
 - `forces.csv`：每个时刻、每个交互刚体的实际外力、safe、root 位移/速度、本轮已执行参考速度、奖励及终止状态；无视频也会写出。
+- `gait.csv`：每控制步一行的双腿关节、双脚接触和骨盆/躯干姿态数据；不需要额外参数，无视频也会写出。
+- `gait.json`：步态日志的单位、坐标系、采样时序、模型来源、接触传感器索引和记录行数。
 - `summary.json`：checkpoint phase、实际时长、步数、总奖励，以及正常到时/跌倒/超时/窗口关闭原因。
 - `args.json`：本次回放参数。
 
 回放默认单环境、关闭自动 reset，跌倒时立即停止并保留末帧，避免反复重置掩盖失败。`--duration` 会延长配置中的 timeout 上限以覆盖请求时长，不关闭跌倒终止条件。输出目录已有上述文件时会拒绝覆盖；省略 `--output-dir` 自动生成新目录。若要看本地窗口，加入 `--play`（需要桌面 DISPLAY）；仅 `--video` 用 EGL 无窗口录制。`--play` 为有限时长的被动观看窗口，不接入鼠标扰动力。
+
+### 步态日志字段与分析
+
+沿用现有 `scripts/eval_mjlab.py` 命令即可自动记录，不改变训练配置、奖励、动作、传感器或旧 checkpoint 的加载条件。
+`gait.csv` 与 `forces.csv` 使用相同的回放时间轴，默认 50 Hz，最后一行保留跌倒/超时标记。
+`step` 从 0 开始，`interval_start_s` 是控制区间开始时间，`time_s` 是执行后的时间。
+
+| 字段组 | 内容及单位 |
+|---|---|
+| `left/right_{hip_pitch,hip_roll,hip_yaw,knee,ankle_pitch,ankle_roll}_joint_*` | 每侧 6 关节的 `pos_rad` 实际角度、`target_rad` 实际下发目标、`default_rad` 默认姿态、`vel_rad_s` 速度、`actuator_torque_Nm` 执行器广义关节力矩、`target_error_rad`（目标减实际） |
+| `left/right_foot_pos_w_*` / `pos_pelvis_*` | 踝 roll 连杆原点在世界系/当前骨盆系的位置，m；z 不是脚底离地高度 |
+| `left/right_foot_w_*` / `foot_pelvis_*` | 足部世界系/相对骨盆的 wxyz 四元数和 roll/pitch/yaw，rad |
+| `left/right_foot_lin_vel_w_*` / `lin_vel_fd_w_*` | 连杆原点的瞬时线速度/本控制区间位置差分速度，m/s |
+| `left/right_foot_ang_vel_w_*` | 世界系角速度，rad/s |
+| `left/right_foot_contact_force_w_*` / `contact_force_norm_N` | 现有脚-地传感器的世界系合力和模长，N；保留传感器原始符号，不是手部外力或压力中心 |
+| `left/right_foot_contact` / `touchdown` / `liftoff` | 接触状态、控制区间内首次接触/离地查询结果，0/1 |
+| `left/right_foot_{current_contact_time,current_air_time,last_contact_time,last_air_time}_s` | 当前支撑/腾空累计时长、上一次支撑/腾空时长，s，沿用 mjlab 传感器定义 |
+| `pelvis_w_*` / `torso_w_*` / `torso_pelvis_*` | 骨盆/躯干的世界系姿态及躯干相对骨盆姿态；前两组还含世界系位置、线速度、角速度 |
+| `double_support` / `single_support` / `flight` | 双支撑、单支撑、双脚腾空，0/1 |
+| `left_minus_right_foot_pelvis_*` | 骨盆系下左脚减右脚的位置，m，用于检查脚间距 |
+
+所有欧拉角采用 `R=Rz(yaw)Ry(pitch)Rx(roll)`，yaw 在 ±π 处回绕，分析角速度/变化量时需先 unwrap。
+`target_rad` 来自 `joint_pos_target`，是最后物理子步经动作延迟、滤波、启动保护和编码器偏置修正后的目标，不是策略原始输出。
+`actuator_torque_Nm` 直接取 `qfrc_actuator`，记录回放步后仿真器采样值，不是被动/接触力矩，也不是整个控制区间的平均力矩。
+脚-地传感器原始力在足底承压时 z 分量可为负；判断接触请用 `contact`/计时字段，比较载荷大小可用 `contact_force_norm_N`，不要直接用 `fz>0` 判断支撑。
+日志不额外调用 `forward()`：遵循 mjlab 既有的步后运动学/执行器力刷新；接触计时来自物理子步更新，与刷新的状态最多可相差一个物理步（默认 5 ms）。
+接触事件查询覆盖一个控制区间，但 20 ms 两行之间完成的短暂接触/离地仍可能遗漏，不能把它当作完整 200 Hz 事件流水。初始落地也可能记为 touchdown。
+
+可据此比较左右腿关节目标误差、力矩/速度峰值和振荡，检查支撑时脚部水平速度、左右支撑时长及骨盆/躯干摆动。
+合理性仍需结合外力、参考速度和视频判断：10 N/safe=15 时以稳定站立及上肢让位为目标；25 N 才主要检查随力迈步，不能用持续走动作为两种工况共同的成功标准。
 
 查看学生时只需把 checkpoint 路径换成 `outputs/mjlab/settle_adapt/checkpoint_final.pt` 或 `outputs/mjlab/settle_student/checkpoint_final.pt`，其余命令一致。更换 force magnitude 为 25 N、safe=15 N 可检查超阈值跟随；先比较无力、10 N 和 25 N 三种场景，再分析训练结果。
