@@ -92,7 +92,12 @@ def eval(cfg):
         keys=keys,
         show_force=cfg.get("eval_show_force", False),
         output_dir=output_dir,
-        experiment_metadata=dict(checkpoint_path=cfg.checkpoint_path, seed=cfg.seed),
+        experiment_metadata=dict(
+            checkpoint_path=cfg.checkpoint_path, seed=cfg.seed, policy_phase=phase,
+            settle_force_schedule=OmegaConf.to_container(schedule) if schedule is not None else None,
+            settle_spring=OmegaConf.to_container(spring) if spring is not None else None,
+            settle_stable_force=OmegaConf.to_container(stable) if stable is not None else None,
+        ),
     )
     
     print(termcolor.colored(trajs, "light_yellow"))

@@ -1,5 +1,47 @@
 # G1SETTLE：阈值下柔顺，阈值上全身跟随
 
+## 2026-12-07：回放中的腿部姿态和步态记录
+
+在 `new_settle` 上用 `scripts/eval.py --settle-force-mode off|stable|spring|pulse` 回放时，
+自动额外保存 `gait-<时间戳>.csv` 与同名 `.json`。不需要新参数，`--headless` 不录像也会记录。
+文件与原有 `motion-*.csv` / `force-*.csv` 同目录、同时间戳，`step` 和 `time_s` 对齐。
+这一功能属于 Isaac 回放诊断，不改变策略输入、奖励、动作、训练或旧checkpoint结构。
+交互窗口 `-p/--play`、导出与独立sim2sim入口不使用此记录器。
+
+CSV每个控制周期一行（通常20ms/50Hz），记录选中的单个环境，首次终止/时间截断前的最后状态也保留：
+
+| 字段前缀/后缀 | 含义 |
+|---|---|
+| `left/right_*_joint_pos_rad` | 双腿髋、膝、踝实际关节角，按资产关节名写列 |
+| `*_joint_target_rad` | 经过动作延迟、滤波、启动保护后，最后一个物理子步送入仿真的位置目标 |
+| `*_joint_default_rad` | 默认关节角，便于判断膝屈曲、髋后坐等偏离 |
+| `*_joint_vel_rad_s` / `*_joint_applied_torque_Nm` | 关节速度与最后物理子步的仿真施加力矩，不是实机测量 |
+| `left/right_foot_pos_w_*_m` / `*_pos_pelvis_*_m` | 足部连杆原点在世界/当前骨盆坐标系的位置 |
+| `left/right_foot_w_roll/pitch/yaw_rad` | 足部在世界系的姿态；同时保存wxyz四元数 |
+| `left/right_foot_pelvis_roll/pitch/yaw_rad` | 足部相对骨盆姿态，判断内外八；同时保存四元数 |
+| `*_foot_lin_vel_w_*_m_s` / `*_lin_vel_fd_w_*_m_s` | 连杆原点瞬时线速度 / 控制周期位置差分速度 |
+| `*_foot_ang_vel_w_*_rad_s` | 足部世界角速度 |
+| `*_foot_contact_force_w_*_N` / `*_contact_force_norm_N` | ContactSensor报告的足部接触合力向量/模长 |
+| `*_foot_contact` / `*_touchdown` / `*_liftoff` | 接触状态与本周期触地/离地事件 |
+| `*_foot_current_contact_time_s` / `*_current_air_time_s` | 当前持续支撑/腾空时间 |
+| `*_foot_last_contact_time_s` / `*_last_air_time_s` | 上一段支撑/腾空时长，用于计算步态周期 |
+| `double_support` / `single_support` / `flight` | 双脚/单脚支撑/双脚均离地标志 |
+| `left_minus_right_foot_pelvis_*_m` | 左脚减右脚的骨盆系相对位置，可看步宽、前后错开程度 |
+| `pelvis_w_*` / `torso_w_*` | 骨盆/躯干世界位置、姿态、连杆速度和角速度 |
+| `torso_pelvis_*` | 躯干相对骨盆姿态，可分辨骨盆倾斜与腰部弯曲 |
+
+角度单位为rad，`R=Rz(yaw)Ry(pitch)Rx(roll)`，yaw会在±π处折返。
+足部取点是 `left/right_ankle_roll_link` 原点：其z不是鞋底净空，不能直接拿它当抬脚高度。
+记录的接触力不是足底压力分布、压力中心或驱动力。
+瞬时速度/力矩/接触力与20ms差分平均速度不必逐点相等。
+事件优先使用传感器的 `compute_first_contact/compute_first_air`；后端无这些方法时使用接触状态转换，
+具体方式写在JSON中。控制周期内很短的接触切换仍可能漏记，不能用50Hz日志推导物理子步的冲击峰值。
+JSON还记录checkpoint路径、seed、策略阶段、施力设置、采样周期、坐标系和字段语义。
+
+建议用同一seed和受力时序对比checkpoint，同时看：静止时关节偏差/脚部运动；
+大力跟随时双脚支撑时序、足端轨迹、步宽、内外八、落地力及骨盆/躯干摆动。
+`safe15/force10`的目标根速度为0，适合看站姿，不能独自证明行走步态是否自然。
+
 ## 2026-12-04：速度取点、续训与受力点奖励
 
 新配置启用 `link_velocity_tracking: true`。Isaac Lab 2.2 的 `body_pos_w` 是连杆原点，

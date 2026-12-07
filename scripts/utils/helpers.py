@@ -655,6 +655,11 @@ def evaluate(
 
     force_records = []
     motion_records = []
+    gait_recorder = None
+    if settle_replay:
+        from scripts.utils.gait_recording import GaitRecorder
+        gait_recorder = GaitRecorder(
+            env.base_env, int(getattr(env.base_env, "lookat_env_i", 0)), experiment_metadata)
     force_history = {"mag": [], "limit": []}
     force_max_history = 400
 
@@ -662,6 +667,8 @@ def evaluate(
     torch.compiler.cudagraph_mark_step_begin()
     with set_exploration_type(exploration_type):
         for i in tqdm(range(env.max_episode_length), miniters=10):
+            if gait_recorder is not None:
+                gait_recorder.begin_step()
             root_start = command.asset.data.root_pos_w.detach().clone() if settle_replay else None
             motion_reference = command.root_vel_ref_w.detach().clone() if settle_replay else None
             following_reference = (_following_reference_snapshot(command)
@@ -705,6 +712,7 @@ def evaluate(
                 if getattr(command, "following_rewards", False):
                     row.update(_following_motion_fields(command, index, motion_reference[index], following_reference))
                 motion_records.append(row)
+                gait_recorder.capture(i, row["terminated"], row["truncated"])
             trajs.append(tensordict.select(*keys, strict=False).cpu())
             if render:
                 frame = env.render("rgb_array")
@@ -785,6 +793,11 @@ def evaluate(
             writer.writeheader()
             writer.writerows(motion_records)
         print(f"root motion log saved to {os.path.abspath(motion_path)}")
+
+    if gait_recorder is not None:
+        gait_path = gait_recorder.save(video_dir, time_str)
+        if gait_path is not None:
+            print(f"leg posture/gait log saved to {gait_path.resolve()} (schema: {gait_path.with_suffix('.json').name})")
 
     info["episode_cnt"] = episode_cnt
     return dict(sorted(info.items())), trajs, stats
