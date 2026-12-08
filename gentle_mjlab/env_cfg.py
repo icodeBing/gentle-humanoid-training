@@ -20,6 +20,7 @@ from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
 from .observations import critic_error, get_task, proprioception
+from .gait_reward import GaitReward
 from .robot import robot_cfg
 from .task import SOURCE_CONFIG, SettleActionCfg, SettleCommandCfg
 
@@ -78,7 +79,8 @@ def settle_metric(env, name):
     return values[name]
 
 
-def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=500_000, randomize=True):
+def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=500_000,
+                 randomize=True, *, gait_enabled=True):
     source = yaml.safe_load(SOURCE_CONFIG.read_text())
     feet = tuple(f"{s}_foot{i}_collision" for s in ("left", "right") for i in range(1, 8))
     events = {"reset_scene": EventTermCfg(func=mdp.reset_scene_to_default, mode="reset")}
@@ -105,6 +107,10 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
                for name, params in source["reward"]["standing"].items()}
     rewards.update({name: RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
                     for name, params in source["reward"]["loco"].items() if params.get("enabled", True)})
+    if gait_enabled:
+        # Replace the sparse touchdown bonus with dense swing and support feedback.
+        rewards.pop("yield_step_air_time")
+        rewards["gait"] = RewardTermCfg(func=GaitReward, weight=1., params=source["mjlab_gait"])
     cfg = ManagerBasedRlEnvCfg(
         seed=seed, decimation=4, episode_length_s=30., scale_rewards_by_dt=True,
         scene=SceneCfg(num_envs=num_envs, extent=3., entities={"robot": robot_cfg()},

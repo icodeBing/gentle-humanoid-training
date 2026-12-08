@@ -167,7 +167,15 @@ def runner_config(phase="train", iterations=30_000, steps=32, minibatches=8):
 class SettleRunner(MjlabOnPolicyRunner):
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
         super().__init__(env, train_cfg, log_dir, device)
-        self.alg.settle_diagnostics = env.unwrapped.command_manager.get_term("settle").task.tracking_diagnostics
+        self.alg.settle_diagnostics = self._settle_diagnostics
+
+    def _settle_diagnostics(self):
+        env = self.env.unwrapped
+        diagnostics = env.command_manager.get_term("settle").task.tracking_diagnostics()
+        if "gait" in env.reward_manager.active_terms:
+            gait = env.reward_manager.get_term_cfg("gait").func
+            diagnostics.update(gait.tracking_diagnostics())
+        return diagnostics
 
     def save(self, path, infos=None):
         # Avoid the stock flat-MLP ONNX exporter: this actor has an encoder.

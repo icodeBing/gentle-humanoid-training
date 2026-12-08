@@ -59,9 +59,10 @@ class GaitLog:
                                      "ankle_pitch", "ankle_roll"))
     TIMERS = ("current_contact_time", "current_air_time", "last_contact_time", "last_air_time")
 
-    def __init__(self, path, env, source=None):
+    def __init__(self, path, env, source=None, *, feet=None):
         self.robot = env.scene["robot"]
         self.sensor = env.scene["feet_ground_contact"]
+        self.feet = feet
         self.dt = float(env.step_dt)
         if self.dt <= 0 or not np.isfinite(self.dt):
             raise ValueError("Gait recording requires a positive finite control interval")
@@ -82,7 +83,8 @@ class GaitLog:
         if self.metadata_path.exists():
             raise FileExistsError(self.metadata_path)
         self.metadata = dict(
-            schema_version=1, control_dt_s=self.dt, physics_dt_s=float(env.physics_dt),
+            schema_version=2 if feet is not None else 1,
+            control_dt_s=self.dt, physics_dt_s=float(env.physics_dt),
             sample_rate_hz=1/self.dt, env_index=0, source=dict(source or {}),
             joint_names=list(self.joint_ids), foot_links={
                 side: f"{side}_ankle_roll_link" for side in self.sensor_ids},
@@ -98,6 +100,13 @@ class GaitLog:
             contact_event_limits="50 Hz by default; transitions that begin and end between rows may be missed; timers reflect native sensor semantics, not interpolated event timestamps",
             terminal="auto_reset=False; final state recorded before stopping; terminated/truncated match forces.csv",
         )
+        if feet is not None:
+            self.metadata["sole_metrics"] = (
+                "sole_clearance_m: lowest foot capsule surface above the plane; negative is penetration. "
+                "sole_xy_speed_m_s: horizontal speed near the lowest surface, an estimate of potential slip; "
+                "interpret as stance slip only while bearing weight. "
+                "normal_load_body_weight: absolute vertical ground load divided by nominal body weight."
+            )
         self.file = self.path.open("x", newline="")
         self.writer = None
 
@@ -152,8 +161,12 @@ class GaitLog:
             pelvis_q, orientations[self.body_ids["torso_link"]]))
         first_contact = _array(self.sensor.compute_first_contact(self.dt)[0])
         first_air = _array(self.sensor.compute_first_air(self.dt)[0])
+        if self.feet is not None:
+            sole = {key: _array(value[0]) for key, value in zip(
+                ("sole_clearance_m", "sole_xy_speed_m_s", "normal_load_body_weight"),
+                self.feet.sample()[:3], strict=True)}
         contact = {}
-        for side, sid in self.sensor_ids.items():
+        for foot_idx, (side, sid) in enumerate(self.sensor_ids.items()):
             bid = self.body_ids[f"{side}_ankle_roll_link"]
             prefix = side + "_foot"
             self._vector(row, prefix + "_pos_w", positions[bid], "m")
@@ -166,6 +179,8 @@ class GaitLog:
             force = _array(sd.force[0, sid])
             self._vector(row, prefix + "_contact_force_w", force, "N")
             row[prefix + "_contact_force_norm_N"] = float(np.linalg.norm(force))
+            if self.feet is not None:
+                row.update({f"{prefix}_{key}": values[foot_idx] for key, values in sole.items()})
             contact[side] = bool(sd.current_contact_time[0, sid] > 0)
             row[prefix + "_contact"] = int(contact[side])
             row[prefix + "_touchdown"] = int(first_contact[sid])

@@ -77,20 +77,21 @@ def main():
     from gentle_mjlab.env_cfg import make_env_cfg
     from gentle_mjlab.learning import SettleActor, runner_config
     from gentle_mjlab.gait_recording import GaitLog
+    from gentle_mjlab.gait_reward import GaitFeet
     from gentle_mjlab.replay import (ReplayLog, VideoWriter, checkpoint_phase, configure_load,
-                                    draw_forces, frame_count, hud_lines, policy_input)
+                                    draw_forces, frame_count, hud_lines, policy_input, replay_gait_enabled)
     from gentle_mjlab.task import SOURCE_CONFIG
 
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
     # Validate schema/phase before allocating simulation/renderer resources.
     phase = checkpoint_phase(checkpoint, checkpoint.get("joint_names", []) if isinstance(checkpoint, dict) else [])
     saved_task = args.checkpoint.parent / "task.yaml"
-    if saved_task.is_file():
-        saved, current = yaml.safe_load(saved_task.read_text()), yaml.safe_load(SOURCE_CONFIG.read_text())
-        if any(saved.get(key) != current.get(key) for key in ("command", "observation", "action", "reward")):
-            raise ValueError("task.yaml beside checkpoint differs from this checkout; use its training code/config")
+    saved = yaml.safe_load(saved_task.read_text()) if saved_task.is_file() else None
+    current = yaml.safe_load(SOURCE_CONFIG.read_text())
+    gait_enabled = replay_gait_enabled(saved, current, checkpoint)
 
-    cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False)
+    cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False,
+                       gait_enabled=gait_enabled)
     cfg.auto_reset = False
     cfg.episode_length_s = max(30., args.duration + .02)
     cfg.viewer.width, cfg.viewer.height = args.width, args.height
@@ -144,7 +145,8 @@ def main():
         print(f"[Replay] phase={phase} ({'teacher' if phase == 'train' else 'student'}), bodies={names}")
         print(f"[Replay] output={output.resolve()}; stop at first fall; action sampling disabled")
         log = ReplayLog(output / "forces.csv")
-        gait = GaitLog(output / "gait.csv", env, source=dict(
+        gait_feet = env.reward_manager.get_term_cfg("gait").func.feet if gait_enabled else GaitFeet(env)
+        gait = GaitLog(output / "gait.csv", env, feet=gait_feet, source=dict(
             phase=phase, checkpoint=str(args.checkpoint.resolve()), seed=args.seed))
         if args.video:
             video = VideoWriter(output / "replay.mp4", args.width, args.height, 1. / env.step_dt)

@@ -146,3 +146,12 @@ randomization:
 
 termination:
   fall_over: {xy_thres: 0.8, z_thres: 0.5}
+
+# mjlab flat-ground gait shaping. The Isaac reward manager reads reward above.
+mjlab_gait:
+  swing_weight: 2.5
+  slip_weight: 0.75
+  flight_weight: 1.5
+  full_speed_m_s: 0.08
+  clearance_target_m: 0.035
+  slip_scale_m_s: 0.10

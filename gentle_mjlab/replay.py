@@ -30,6 +30,19 @@ def checkpoint_phase(checkpoint, joint_names):
     return phase
 
 
+def replay_gait_enabled(saved, current, checkpoint):
+    """Keep the original reward behavior when replaying pre-gait models."""
+    if saved is None:
+        return checkpoint.get("settle_task_revision", 0) >= 3
+    if any(saved.get(key) != current.get(key) for key in ("command", "observation", "action", "reward")):
+        raise ValueError("task.yaml beside checkpoint differs from this checkout; use its training code/config")
+    if "mjlab_gait" not in saved:
+        return False
+    if saved["mjlab_gait"] != current["mjlab_gait"]:
+        raise ValueError("mjlab_gait settings differ from training; use the checkpoint's training config")
+    return True
+
+
 def policy_input(obs, phase):
     # Never accidentally evaluate a teacher via the student estimator.
     if phase == "train":

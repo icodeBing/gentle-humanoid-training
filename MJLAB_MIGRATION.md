@@ -139,6 +139,10 @@ PYTHONPATH=. .venv-mjlab/bin/python scripts/train_mjlab.py \
 
 每个阶段写出 `checkpoint_final.pt`；adapt/finetune 还写出只接受 policy 张量的 `student_policy.pt`。`args.json`、`task.yaml` 和 `versions.json` 用于追溯训练条件。继续同一阶段时加入 `--resume --checkpoint <该阶段检查点>`；`--iterations` 表示此次追加的迭代数。TensorBoard 可从 `outputs/mjlab` 读取奖励及 target_speed/actual_speed/velocity_error/load/excess/hand_error 指标。
 
+新版 mjlab 教师用连续步态奖励替代原先的腾空落地奖励。身体沿参考方向前进且另一脚承重时，卸载脚刚上抬就能得到小幅奖励，继续抬高并沿参考方向前摆则得到更多奖励。承重时足底水平速度过大会扣分，双脚腾空也会扣分。奖励在参考速度越过原有静止阈值后逐渐启用。净空取 G1 脚部碰撞胶囊最低表面距平地的高度，默认 3.5 cm 达到净空项上限。TensorBoard 的 `Loss/gait/*` 记录移动样本的承重脚滑移、摆动净空、单支撑和双脚腾空比例。
+
+旧教师可以用 `--phase train --warm-start --checkpoint <旧教师 checkpoint_final.pt>` 在新目录继续训练。新奖励对应任务 revision 3，原有观测和模型形状仍为 schema 2。旧模型回放会按其保存配置使用原奖励，适合与新模型用相同载荷和 seed 做对照。
+
 ## 回放与视频录制
 
 mjlab checkpoint 使用独立入口 `scripts/eval_mjlab.py`，不能用启动 Isaac 的 `scripts/eval.py`。此入口直接加载 actor 和归一化参数，不构建训练优化器：自动识别 train（teacher）、adapt 和 finetune（student）。teacher 读取 policy+priv；student 只读取 policy。这里的 `--checkpoint` 要传 `checkpoint_final.pt` 或 `model_*.pt`，不能传学生导出文件 `student_policy.pt`。若 checkpoint 旁有 `task.yaml`，会核对它和当前代码的关键任务配置，避免悄悄使用不同奖励/观测配置。
@@ -205,6 +209,7 @@ python scripts/eval_mjlab.py \
 | `left/right_foot_lin_vel_w_*` / `lin_vel_fd_w_*` | 连杆原点的瞬时线速度/本控制区间位置差分速度，m/s |
 | `left/right_foot_ang_vel_w_*` | 世界系角速度，rad/s |
 | `left/right_foot_contact_force_w_*` / `contact_force_norm_N` | 现有脚-地传感器的世界系合力和模长，N；保留传感器原始符号，不是手部外力或压力中心 |
+| `left/right_foot_sole_clearance_m` / `sole_xy_speed_m_s` / `normal_load_body_weight` | 碰撞足底距平地的最小高度、最低表面附近的水平速率、竖直载荷占名义体重的比例。负净空表示穿透，速率在承重时用作滑移估计 |
 | `left/right_foot_contact` / `touchdown` / `liftoff` | 接触状态、控制区间内首次接触/离地查询结果，0/1 |
 | `left/right_foot_{current_contact_time,current_air_time,last_contact_time,last_air_time}_s` | 当前支撑/腾空累计时长、上一次支撑/腾空时长，s，沿用 mjlab 传感器定义 |
 | `pelvis_w_*` / `torso_w_*` / `torso_pelvis_*` | 骨盆/躯干的世界系姿态及躯干相对骨盆姿态；前两组还含世界系位置、线速度、角速度 |
