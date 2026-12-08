@@ -156,7 +156,8 @@ def runner_config(phase="train", iterations=30_000, steps=32, minibatches=8):
     cfg.critic.hidden_dims = (512, 512, 256)
     cfg.critic.obs_normalization = True
     cfg.algorithm.class_name = "gentle_mjlab.learning:SettlePPO"
-    cfg.algorithm.learning_rate = 1.e-4 if phase == "finetune" else 5.e-4
+    cfg.algorithm.learning_rate = 1.e-4 if phase == "finetune" else 3.e-4
+    cfg.algorithm.desired_kl = .02
     cfg.algorithm.num_mini_batches = minibatches
     cfg.algorithm.entropy_coef = .002 if phase == "finetune" else .005
     result = asdict(cfg)

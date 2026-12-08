@@ -40,6 +40,8 @@ def replay_gait_enabled(saved, current, checkpoint):
         return False
     if saved["mjlab_gait"] != current["mjlab_gait"]:
         raise ValueError("mjlab_gait settings differ from training; use the checkpoint's training config")
+    if saved.get("mjlab_posture") != current.get("mjlab_posture"):
+        raise ValueError("mjlab_posture settings differ from training; use the checkpoint's training config")
     return True
 
 

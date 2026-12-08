@@ -19,6 +19,7 @@ from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
+from .compat import quat_apply_inverse
 from .observations import critic_error, get_task, proprioception
 from .gait_reward import GaitReward
 from .robot import robot_cfg
@@ -55,6 +56,23 @@ def regularization(env, name):
     if name == "joint_pos_limits":
         # Source normalizes soft-limit violations by (1 - soft_factor).
         return -mdp.joint_pos_limits(env) / .1
+    if name == "torso_upright":
+        torso_id = get_task(env).torso_idx_asset
+        torso_quat = d.body_link_quat_w[:, torso_id]
+        gravity_w = torch.tensor((0., 0., -1.), device=env.device, dtype=torso_quat.dtype).expand(env.num_envs, 3)
+        torso_gravity_b = quat_apply_inverse(torso_quat, gravity_w)
+        return -torso_gravity_b[:, :2].square().sum(-1).clamp_max(1.)
+    if name == "waist_posture":
+        waist_ids = getattr(env, "_settle_waist_ids", None)
+        if waist_ids is None:
+            waist_ids = torch.tensor(
+                [i for i, jname in enumerate(robot.joint_names) if "waist" in jname],
+                device=env.device, dtype=torch.long,
+            )
+            env._settle_waist_ids = waist_ids
+        if waist_ids.numel() == 0:
+            return torch.zeros(env.num_envs, device=env.device)
+        return -(d.joint_pos[:, waist_ids] - d.default_joint_pos[:, waist_ids]).square().sum(-1)
     raise KeyError(name)
 
 
@@ -111,6 +129,8 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
         # Replace the sparse touchdown bonus with dense swing and support feedback.
         rewards.pop("yield_step_air_time")
         rewards["gait"] = RewardTermCfg(func=GaitReward, weight=1., params=source["mjlab_gait"])
+        for name, params in source.get("mjlab_posture", {}).items():
+            rewards[name] = RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
     cfg = ManagerBasedRlEnvCfg(
         seed=seed, decimation=4, episode_length_s=30., scale_rewards_by_dt=True,
         scene=SceneCfg(num_envs=num_envs, extent=3., entities={"robot": robot_cfg()},

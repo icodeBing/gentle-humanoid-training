@@ -77,16 +77,22 @@ def gait_terms(target, root_velocity, foot_velocity, clearance, sole_speed, load
     swing_progress = (foot_forward / target_speed.clamp_min(full_speed)).clamp(0., 1.)
     root_forward = (root_velocity * direction).sum(-1, keepdim=True)
     forward_progress = (root_forward / target_speed.clamp_min(full_speed)).clamp(0., 1.)
-    # Near-unloaded feet earn a small lift signal before clearing the floor.
-    # Sustained swing reward requires clearance and directional advance.
+    # Allow a nonzero startup floor when initiating a step from rest (root_forward ~ 0)
+    # so the policy can earn swing credit before pelvis velocity builds up, while
+    # still gating out backward motion.
+    not_reversing = ((root_forward + .05) / .05).clamp(0., 1.)
+    progress_gate = not_reversing * (.35 + .65 * forward_progress)
+    # Near-unloaded feet earn a lift/clearance signal before clearing the floor;
+    # full swing reward combines clearance with directional foot advance.
     support = ((load - .10) / .25).clamp(0., 1.) * contact
-    unload = (1. - load / .15).clamp(0., 1.)
+    unload = (1. - load / .25).clamp(0., 1.)
     clear = ((clearance - .005) / (clearance_target - .005)).clamp(0., 1.)
     near_surface = ((clearance + .005) / .005).clamp(0., 1.)
     lift = (foot_velocity[..., 2] / .12).clamp(0., 1.) * near_surface * (1. - clear)
-    swing = support.flip(-1) * unload * (.8 * clear * swing_progress + .2 * lift)
+    step_quality = .60 * clear * swing_progress + .20 * clear + .20 * lift
+    swing = support.flip(-1) * unload * step_quality
     swing = swing.sum(-1, keepdim=True)
-    swing = swing * forward_progress * balance * moving
+    swing = swing * progress_gate * balance * moving
 
     # Normalize by a meaningful speed and cap the drift cost so rebounds
     # cannot dominate posture/velocity rewards. Heavily loaded feet count most.
