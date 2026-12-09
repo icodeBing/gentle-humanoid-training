@@ -21,7 +21,7 @@ from mjlab.viewer import ViewerConfig
 
 from .compat import quat_apply_inverse
 from .observations import critic_error, get_task, proprioception
-from .gait_reward import GaitReward
+from .gait_reward import GaitReward, LowerBodyVariablePosture
 from .robot import robot_cfg
 from .task import SOURCE_CONFIG, SettleActionCfg, SettleCommandCfg
 
@@ -57,43 +57,16 @@ def regularization(env, name):
         # Source normalizes soft-limit violations by (1 - soft_factor).
         return -mdp.joint_pos_limits(env) / .1
     if name == "torso_upright":
+        # Official mjlab G1 upright reward on torso_link: exp(-xy_sq / 0.2).
         torso_id = get_task(env).torso_idx_asset
         torso_quat = d.body_link_quat_w[:, torso_id]
         gravity_w = torch.tensor((0., 0., -1.), device=env.device, dtype=torso_quat.dtype).expand(env.num_envs, 3)
         torso_gravity_b = quat_apply_inverse(torso_quat, gravity_w)
-        return -torso_gravity_b[:, :2].square().sum(-1).clamp_max(1.)
-    if name == "waist_posture":
-        waist_ids = getattr(env, "_settle_waist_ids", None)
-        if waist_ids is None:
-            waist_ids = torch.tensor(
-                [i for i, jname in enumerate(robot.joint_names) if "waist" in jname],
-                device=env.device, dtype=torch.long,
-            )
-            env._settle_waist_ids = waist_ids
-        if waist_ids.numel() == 0:
-            return torch.zeros(env.num_envs, device=env.device)
-        return -(d.joint_pos[:, waist_ids] - d.default_joint_pos[:, waist_ids]).square().sum(-1)
-    if name == "leg_alignment":
-        cache = getattr(env, "_settle_leg_align", None)
-        if cache is None:
-            ids, weights = [], []
-            for i, jname in enumerate(robot.joint_names):
-                if "hip_yaw" in jname or "ankle_roll" in jname:
-                    ids.append(i)
-                    weights.append(1.0)
-                elif "hip_roll" in jname:
-                    ids.append(i)
-                    weights.append(0.5)
-            cache = (
-                torch.tensor(ids, device=env.device, dtype=torch.long),
-                torch.tensor(weights, device=env.device, dtype=d.joint_pos.dtype),
-            )
-            env._settle_leg_align = cache
-        ids, weights = cache
-        if ids.numel() == 0:
-            return torch.zeros(env.num_envs, device=env.device)
-        diff = d.joint_pos[:, ids] - d.default_joint_pos[:, ids]
-        return -(diff.square() * weights).sum(-1)
+        return torch.exp(-torso_gravity_b[:, :2].square().sum(-1) / 0.2)
+    if name == "torso_ang_vel":
+        # Official mjlab G1 body_angular_velocity_penalty on torso_link roll/pitch.
+        torso_id = get_task(env).torso_idx_asset
+        return -d.body_link_ang_vel_w[:, torso_id, :2].square().sum(-1)
     raise KeyError(name)
 
 
@@ -147,11 +120,18 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
     rewards.update({name: RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
                     for name, params in source["reward"]["loco"].items() if params.get("enabled", True)})
     if gait_enabled:
-        # Replace the sparse touchdown bonus with dense swing and support feedback.
+        # Replace legacy touchdown/lower-body terms with official mjlab G1 gait + posture.
         rewards.pop("yield_step_air_time")
+        rewards.pop("stand_lower_body", None)
         rewards["gait"] = RewardTermCfg(func=GaitReward, weight=1., params=source["mjlab_gait"])
         for name, params in source.get("mjlab_posture", {}).items():
-            rewards[name] = RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
+            if name == "lower_body_pose":
+                rewards[name] = RewardTermCfg(
+                    func=LowerBodyVariablePosture, weight=params["weight"],
+                    params={"walking_threshold": params.get("walking_threshold", 0.05)},
+                )
+            else:
+                rewards[name] = RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
     cfg = ManagerBasedRlEnvCfg(
         seed=seed, decimation=4, episode_length_s=30., scale_rewards_by_dt=True,
         scene=SceneCfg(num_envs=num_envs, extent=3., entities={"robot": robot_cfg()},

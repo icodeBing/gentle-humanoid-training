@@ -1,4 +1,6 @@
-"""Movement-only gait shaping for G1 on the mjlab flat-ground SETTLE task."""
+"""Official mjlab Unitree G1 lower-body gait & posture shaping for flat-ground SETTLE."""
+
+import re
 
 import torch
 
@@ -6,6 +8,22 @@ import torch
 FEET = ("left_ankle_roll_link", "right_ankle_roll_link")
 SOLE_GEOMS = tuple(tuple(f"{side}_foot{i}_collision" for i in range(1, 8))
                    for side in ("left", "right"))
+
+# Official mjlab Unitree G1 flat-ground walking per-joint posture tolerances,
+# scoped to waist + lower body so upper-body compliance stays unconstrained.
+G1_LOWER_JOINT_PATTERN = r".*(waist|hip|knee|ankle).*"
+G1_STD_STANDING = {r".*": 0.05}
+G1_STD_WALKING = {
+    r".*hip_pitch.*": 0.30,
+    r".*hip_roll.*": 0.15,
+    r".*hip_yaw.*": 0.15,
+    r".*knee.*": 0.35,
+    r".*ankle_pitch.*": 0.25,
+    r".*ankle_roll.*": 0.10,
+    r".*waist_yaw.*": 0.20,
+    r".*waist_roll.*": 0.08,
+    r".*waist_pitch.*": 0.10,
+}
 
 
 def sole_kinematics(centers, axes, sizes, foot_pos, foot_lin_vel, foot_ang_vel, ground_z):
@@ -65,115 +83,140 @@ class GaitFeet:
         return clearance, sole_speed, normal_load, contact, foot_velocity
 
 
-def gait_terms(target, root_velocity, foot_velocity, clearance, sole_speed, load, contact,
-               balance, moving_threshold, full_speed, clearance_target, slip_scale,
-               touchdown=None, last_air_time=None, clearance_min=.015, air_time_min=.15,
-               clearance_max=.11):
-    """Shape forward swing, air time, support and slip without imposing a gait clock."""
-    target_speed = target.norm(dim=-1, keepdim=True)
-    direction = target / target_speed.clamp_min(1e-6)
-    moving = ((target_speed - moving_threshold) / (full_speed - moving_threshold)).clamp(0., 1.)
-
-    relative_xy = foot_velocity[..., :2] - root_velocity.unsqueeze(-2)
-    foot_forward = (relative_xy * direction.unsqueeze(-2)).sum(-1)
-    swing_progress = (foot_forward / target_speed.clamp_min(full_speed)).clamp(0., 1.)
-    root_forward = (root_velocity * direction).sum(-1, keepdim=True)
-    forward_progress = (root_forward / target_speed.clamp_min(full_speed)).clamp(0., 1.)
-    # Allow a nonzero startup floor when initiating a step from rest (root_forward ~ 0)
-    # so the policy can earn swing credit before pelvis velocity builds up, while
-    # still gating out backward motion.
-    not_reversing = ((root_forward + .05) / .05).clamp(0., 1.)
-    progress_gate = not_reversing * (.35 + .65 * forward_progress)
-    # Peaked clearance target: ramp up from clearance_min to clearance_target (e.g. 6 cm),
-    # then decay above clearance_target so high-knee / frog-leg kicks earn less than a
-    # natural low-clearance swing. Require forward swing rather than static leg holding.
-    support = ((load - .10) / .25).clamp(0., 1.) * contact
-    unload = (1. - load / .25).clamp(0., 1.)
-    below = ((clearance - clearance_min) / (clearance_target - clearance_min)).clamp(0., 1.)
-    above = torch.exp(-((clearance - clearance_target).clamp_min(0.) / .04).square())
-    clear = below * above
-    near_surface = ((clearance + .005) / (clearance_min + .005)).clamp(0., 1.)
-    lift = (foot_velocity[..., 2] / .12).clamp(0., 1.) * near_surface * (1. - below)
-    step_quality = .90 * clear * swing_progress + .10 * lift
-    swing = support.flip(-1) * unload * step_quality
-    swing = swing.sum(-1, keepdim=True)
-    swing = swing * progress_gate * balance * moving
-
-    # Explicit penalty for exaggerated foot lift above clearance_max (e.g. > 11 cm).
-    excess_clear = ((clearance - clearance_max).clamp_min(0.) / .05).square().clamp_max(4.)
-    high_lift = -moving * excess_clear.sum(-1, keepdim=True)
-
-    # Bidirectional touchdown air-time shaping: penalize short shuffling steps
-    # (< air_time_min) and cap positive reward around ~0.27 s to prevent flamingo holds.
-    if touchdown is not None and last_air_time is not None:
-        air_delta = (last_air_time - air_time_min).clamp(-.10, .12) * touchdown
-        air_pos = air_delta.clamp_min(0.).sum(-1, keepdim=True) * forward_progress * balance * moving
-        air_neg = air_delta.clamp_max(0.).sum(-1, keepdim=True) * moving
-        air_time = air_pos + air_neg
-    else:
-        air_time = torch.zeros_like(swing)
-
-    # Normalize by a meaningful speed and cap the drift cost so rebounds
-    # cannot dominate posture/velocity rewards. Heavily loaded feet count most.
-    slip_cost = ((sole_speed / slip_scale).square().clamp_max(4.) * support).sum(-1, keepdim=True)
-    flight = ~contact.any(-1, keepdim=True)
-    return swing, -moving * slip_cost, -moving * flight, air_time, high_lift, moving, support
+def resolve_joint_stds(joint_names, std_map):
+    """Resolve regex-keyed per-joint stds for waist + lower-body joints."""
+    ids, stds = [], []
+    for i, name in enumerate(joint_names):
+        if not re.match(G1_LOWER_JOINT_PATTERN, name):
+            continue
+        matched = None
+        for pattern, val in std_map.items():
+            if re.match(pattern, name):
+                matched = float(val)
+                break
+        if matched is None:
+            raise ValueError(f"No posture std matched lower-body joint {name!r}")
+        ids.append(i)
+        stds.append(matched)
+    return ids, stds
 
 
-class GaitReward:
-    """One manager term so rewards and diagnostics share the same samples."""
+def variable_posture_reward(joint_pos, default_pos, target_speed, std_standing, std_walking,
+                            walking_threshold=0.05):
+    """Official mjlab variable_posture: exp(-mean((q - q_def)^2 / std^2))."""
+    walking = (target_speed >= walking_threshold).to(joint_pos.dtype).reshape(-1, 1)
+    std = std_standing * (1. - walking) + std_walking * walking
+    err_sq = (joint_pos - default_pos).square()
+    return torch.exp(-(err_sq / std.square()).mean(dim=-1))
+
+
+class LowerBodyVariablePosture:
+    """Official mjlab G1 variable_posture restricted to waist + lower body."""
 
     def __init__(self, cfg, env):
         self.task = env.command_manager.get_term("settle").task
-        if cfg.params["full_speed_m_s"] <= self.task.moving_speed_threshold:
-            raise ValueError("Gait full speed must exceed the SETTLE moving threshold")
-        clearance_min = cfg.params.get("clearance_min_m", .015)
-        clearance_max = cfg.params.get("clearance_max_m", .11)
-        if not (clearance_min < cfg.params["clearance_target_m"] < clearance_max) or cfg.params["slip_scale_m_s"] <= 0.:
-            raise ValueError("Gait requires clearance_min < clearance_target < clearance_max and a positive slip scale")
-        self.feet = GaitFeet(env)
-        self.sums = torch.zeros(10, device=env.device)
+        robot = env.scene["robot"]
+        ids, walk_stds = resolve_joint_stds(robot.joint_names, G1_STD_WALKING)
+        _, stand_stds = resolve_joint_stds(robot.joint_names, G1_STD_STANDING)
+        self.joint_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
+        self.std_standing = torch.tensor(stand_stds, device=env.device, dtype=torch.float32).unsqueeze(0)
+        self.std_walking = torch.tensor(walk_stds, device=env.device, dtype=torch.float32).unsqueeze(0)
 
-    def __call__(self, env, *, swing_weight, slip_weight, flight_weight, full_speed_m_s,
-                 clearance_target_m, slip_scale_m_s, air_time_weight=1.0, high_lift_weight=.5,
-                 clearance_min_m=.015, clearance_max_m=.11, air_time_min_s=.15):
+    def __call__(self, env, walking_threshold=0.05):
+        robot = env.scene["robot"]
+        target = self.task._reward_value("velocity", self.task.root_vel_ref_w)[:, :2]
+        target_speed = target.norm(dim=-1)
+        return variable_posture_reward(
+            robot.data.joint_pos[:, self.joint_ids],
+            robot.data.default_joint_pos[:, self.joint_ids],
+            target_speed, self.std_standing, self.std_walking, walking_threshold,
+        )
+
+
+def gait_terms(target, foot_velocity, clearance, sole_speed, contact, peak_heights, first_contact,
+               command_threshold=0.05, target_height=0.08):
+    """Official mjlab G1 flat-ground gait penalties: feet_clearance, feet_swing_height, feet_slip."""
+    target_speed = target.norm(dim=-1)
+    active = (target_speed > command_threshold).to(clearance.dtype)
+    height = clearance.clamp_min(0.)
+
+    # Official feet_clearance: sum(|foot_height - target_height| * ||foot_vel_xy||) * active
+    vel_xy_norm = foot_velocity[..., :2].norm(dim=-1)
+    clearance_cost = (torch.abs(height - target_height) * vel_xy_norm).sum(dim=-1) * active
+
+    # Official feet_swing_height: track peak height in air; penalize (peak / target - 1)^2 at landing.
+    in_air = ~contact
+    new_peaks = torch.where(in_air, torch.maximum(peak_heights, height), peak_heights)
+    swing_err = new_peaks / target_height - 1.0
+    swing_height_cost = (swing_err.square() * first_contact.to(clearance.dtype)).sum(dim=-1) * active
+    next_peaks = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
+
+    # Official feet_slip: sum(sole_xy_speed^2 * in_contact) * active
+    slip_cost = (sole_speed.square() * contact.to(clearance.dtype)).sum(dim=-1) * active
+    return -clearance_cost, -swing_height_cost, -slip_cost, new_peaks, next_peaks, active
+
+
+class GaitReward:
+    """Official mjlab G1 gait reward bundle + physical diagnostics."""
+
+    def __init__(self, cfg, env):
+        self.task = env.command_manager.get_term("settle").task
+        if cfg.params["target_height_m"] <= 0.:
+            raise ValueError("Gait target_height_m must be positive")
+        self.feet = GaitFeet(env)
+        self.peak_heights = torch.zeros(env.num_envs, 2, device=env.device, dtype=torch.float32)
+        self.sums = torch.zeros(11, device=env.device)
+
+    def reset(self, env_ids=None):
+        if env_ids is None:
+            self.peak_heights.zero_()
+        else:
+            self.peak_heights[env_ids] = 0.
+
+    def __call__(self, env, *, clearance_weight, swing_height_weight, slip_weight,
+                 target_height_m, command_threshold_m_s):
         task = self.task
         target = task._reward_value("velocity", task.root_vel_ref_w)[:, :2]
         clearance, sole_speed, load, contact, foot_velocity = self.feet.sample()
+        just_reset = env.episode_length_buf <= 1
+        if just_reset.any():
+            self.peak_heights[just_reset] = 0.
         sensor = self.feet.sensor
-        touchdown = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
+        first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
         last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
-        swing, slip, flight, air_time, high_lift, moving, support = gait_terms(
-            target, task.root_velocity_w()[:, :2], foot_velocity, clearance, sole_speed, load,
-            contact, task._balance_factor(), task.moving_speed_threshold, full_speed_m_s,
-            clearance_target_m, slip_scale_m_s, touchdown=touchdown, last_air_time=last_air_time,
-            clearance_min=clearance_min_m, air_time_min=air_time_min_s, clearance_max=clearance_max_m,
+        clearance_r, swing_height_r, slip_r, peaks_at_step, next_peaks, active_f = gait_terms(
+            target, foot_velocity, clearance, sole_speed, contact, self.peak_heights,
+            first_contact, command_threshold=command_threshold_m_s, target_height=target_height_m,
         )
-        # Scale event-based touchdown term by 1/step_dt so its episode contribution
-        # is independent of control dt when scale_rewards_by_dt=True.
-        air_time_rate = air_time / env.step_dt
-        active = (moving > 0).squeeze(-1)
+        self.peak_heights = next_peaks
+
+        active = active_f > 0
+        support = ((load - .10) / .25).clamp(0., 1.) * contact
         bearing = (support >= .5) & active.unsqueeze(-1)
         swinging = (~contact) & contact.flip(-1) & active.unsqueeze(-1)
-        moving_td = touchdown & active.unsqueeze(-1)
+        moving_td = first_contact & active.unsqueeze(-1)
         self.sums += torch.stack([
             active.sum(), bearing.sum(), (sole_speed * bearing).sum(),
             swinging.sum(), (clearance.clamp_min(0.) * swinging).sum(),
             ((contact.sum(-1) == 1) & active).sum(),
-            ((~contact.any(-1)) & active).sum(), swing.sum(),
+            ((~contact.any(-1)) & active).sum(),
             moving_td.sum(), (last_air_time * moving_td).sum(),
+            (peaks_at_step * moving_td).sum(),
+            (clearance_weight * clearance_r + swing_height_weight * swing_height_r
+             + slip_weight * slip_r)[active].sum() if active.any() else torch.tensor(0., device=env.device),
         ])
-        return (swing_weight * swing + slip_weight * slip + flight_weight * flight
-                + air_time_weight * air_time_rate + high_lift_weight * high_lift).squeeze(-1)
+        return clearance_weight * clearance_r + swing_height_weight * swing_height_r + slip_weight * slip_r
 
     def tracking_diagnostics(self):
         s = self.sums
         names = ("moving_samples", "moving_loaded_slip_speed_m_s", "moving_swing_clearance_m",
-                 "moving_single_support_fraction", "moving_flight_fraction", "swing_reward",
-                 "moving_touchdown_air_time_s")
+                 "moving_single_support_fraction", "moving_flight_fraction",
+                 "moving_touchdown_air_time_s", "moving_peak_height_m", "moving_gait_reward")
         moving = s[0].clamp_min(1)
-        values = torch.stack([s[0], s[2] / s[1].clamp_min(1), s[4] / s[3].clamp_min(1),
-                              s[5] / moving, s[6] / moving, s[7] / moving,
-                              s[9] / s[8].clamp_min(1)]).cpu().tolist()
+        td = s[7].clamp_min(1)
+        values = torch.stack([
+            s[0], s[2] / s[1].clamp_min(1), s[4] / s[3].clamp_min(1),
+            s[5] / moving, s[6] / moving, s[8] / td, s[9] / td, s[10] / moving,
+        ]).cpu().tolist()
         s.zero_()
         return {f"gait/{name}": val for name, val in zip(names, values)}
