@@ -7,7 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
-SETTLE_TASK_REVISION = 4  # startup-friendly gait, torso/waist posture, balanced follow weights
+SETTLE_TASK_REVISION = 5  # anti-shuffling air-time, 6.5 cm clearance, tighter stance slip
 
 
 class Proprioception:
