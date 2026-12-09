@@ -195,6 +195,14 @@ M_body * dv_ref/dt = F_follow - D_body * v_ref
 
 ## 从头训练
 
+训练期间会同时将标量指标写入 TensorBoard。默认事件文件位于每次 Hydra 运行目录下的 `tensorboard/`，可从项目根目录启动查看：
+
+```bash
+tensorboard --logdir outputs/日期/时间-G1SETTLE-ppo/tensorboard --port 6006 --bind_all
+```
+
+把路径替换成实际训练运行目录。也可以在训练命令中用 `tensorboard.log_dir=/绝对路径` 指定事件文件目录。
+
 344维旧版迁移到326维无根速度版时，普通/特权观测布局和归一化维数变化，必须重新训练 teacher → adapt → finetune。
 本页顶部2026-12-04补丁保持326/487维度，已有无根速度版教师可warm-start；奖励迁移不能使用完整resume。
 加载时会在归一化/权重加载前检查观测布局，结构错误直接报错。旧模型仍可使用自己保存的 cfg.yaml 回放。

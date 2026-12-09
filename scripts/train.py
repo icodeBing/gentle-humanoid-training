@@ -1,4 +1,5 @@
 import torch
+from torch.utils.tensorboard import SummaryWriter
 # import warp
 import hydra
 import numpy as np
@@ -40,6 +41,21 @@ import os
 FILE_PATH = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(FILE_PATH, "..", "cfg")
 
+
+def log_tensorboard_scalars(writer, values, step):
+    for tag, value in values.items():
+        if isinstance(value, torch.Tensor):
+            if value.numel() != 1:
+                continue
+            value = value.detach().cpu().item()
+        elif isinstance(value, np.ndarray):
+            if value.size != 1:
+                continue
+            value = value.item()
+
+        if isinstance(value, (int, float, np.number)):
+            writer.add_scalar(tag, float(value), step)
+
 @hydra.main(config_path=CONFIG_PATH, config_name="train", version_base=None)
 def main(cfg: DictConfig):
     OmegaConf.resolve(cfg)
@@ -76,6 +92,13 @@ def main(cfg: DictConfig):
 
     need_logging = aa.is_main_process()
     if need_logging:
+        tensorboard_log_dir = os.path.expanduser(os.path.expandvars(cfg.tensorboard.log_dir))
+        if not os.path.isabs(tensorboard_log_dir):
+            tensorboard_log_dir = os.path.join(os.getcwd(), tensorboard_log_dir)
+        os.makedirs(tensorboard_log_dir, exist_ok=True)
+        tensorboard_writer = SummaryWriter(log_dir=tensorboard_log_dir, flush_secs=10)
+        print(f"TensorBoard log directory: {tensorboard_log_dir}")
+
         run = wandb.init(
             job_type=cfg.wandb.job_type,
             project=cfg.wandb.project,
@@ -215,6 +238,7 @@ def main(cfg: DictConfig):
                 save(policy, f"checkpoint_{global_iter + 1}")
 
             run.log(info, step=global_iter)
+            log_tensorboard_scalars(tensorboard_writer, info, global_iter)
             print(OmegaConf.to_yaml({k: v for k, v in info.items() if isinstance(v, (float, int))}))
     
     if aa.is_main_process():
@@ -223,6 +247,9 @@ def main(cfg: DictConfig):
         policy_eval = policy.get_rollout_policy("eval")
         info, trajs, stats = evaluate(env, policy_eval, render=cfg.eval_render, seed=cfg.seed)
         run.log(info, step = training_state["iterations_completed"])
+        log_tensorboard_scalars(tensorboard_writer, info, training_state["iterations_completed"])
+        tensorboard_writer.flush()
+        tensorboard_writer.close()
 
         wandb.finish()
     exit(0)

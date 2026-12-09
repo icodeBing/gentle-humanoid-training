@@ -32,6 +32,9 @@ wandb:
   id: null
   notes: null
 
+tensorboard:
+  log_dir: tensorboard
+
 defaults:
   - task: G1/G1_gentle
   - algo: ppo_train

@@ -10,6 +10,7 @@ setup(
         "omegaconf",
         "mujoco",
         "wandb",
+        "tensorboard",
         "moviepy",
         "imageio",
         "xxhash",
