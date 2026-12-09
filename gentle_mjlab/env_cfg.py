@@ -73,6 +73,27 @@ def regularization(env, name):
         if waist_ids.numel() == 0:
             return torch.zeros(env.num_envs, device=env.device)
         return -(d.joint_pos[:, waist_ids] - d.default_joint_pos[:, waist_ids]).square().sum(-1)
+    if name == "leg_alignment":
+        cache = getattr(env, "_settle_leg_align", None)
+        if cache is None:
+            ids, weights = [], []
+            for i, jname in enumerate(robot.joint_names):
+                if "hip_yaw" in jname or "ankle_roll" in jname:
+                    ids.append(i)
+                    weights.append(1.0)
+                elif "hip_roll" in jname:
+                    ids.append(i)
+                    weights.append(0.5)
+            cache = (
+                torch.tensor(ids, device=env.device, dtype=torch.long),
+                torch.tensor(weights, device=env.device, dtype=d.joint_pos.dtype),
+            )
+            env._settle_leg_align = cache
+        ids, weights = cache
+        if ids.numel() == 0:
+            return torch.zeros(env.num_envs, device=env.device)
+        diff = d.joint_pos[:, ids] - d.default_joint_pos[:, ids]
+        return -(diff.square() * weights).sum(-1)
     raise KeyError(name)
 
 

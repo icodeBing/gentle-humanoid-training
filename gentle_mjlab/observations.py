@@ -7,7 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
-SETTLE_TASK_REVISION = 5  # anti-shuffling air-time, 6.5 cm clearance, tighter stance slip
+SETTLE_TASK_REVISION = 6  # peaked clearance, high-lift penalty, leg alignment regularization
 
 
 class Proprioception:

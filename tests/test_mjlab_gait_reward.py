@@ -30,19 +30,20 @@ class GaitRewardTests(unittest.TestCase):
         foot_speed[0, :, :2] = x  # Feet drag at the same speed as the torso.
         foot_speed[1:, 0, :2] = x * 2
         foot_speed[3, 0, :2] = -x * 2
-        clearance = torch.tensor([[0., 0.], [.065, 0.], [.065, .065], [.065, 0.],
-                                  [.065, 0.], [.065, 0.], [.065, 0.]])
+        clearance = torch.tensor([[0., 0.], [.06, 0.], [.06, .06], [.06, 0.],
+                                  [.06, 0.], [.06, 0.], [.06, 0.]])
         load = torch.tensor([[.5, .5], [0., 1.], [0., 0.], [0., 1.], [0., 1.], [0., 1.], [0., 1.]])
         contact = load > 0
         slip_speed = torch.tensor([[.22, .22], [.44, 0.], [.44, 0.], [.44, 0.],
                                    [.44, 0.], [.44, 0.], [.44, .22]])
-        swing, slip, flight, air_time, _, _ = gait_terms(
+        swing, slip, flight, air_time, high_lift, _, _ = gait_terms(
             target, root, foot_speed, clearance, slip_speed, load, contact, torch.ones(n, 1),
-            .01, .08, .065, .05)
-        torch.testing.assert_close(swing[:, 0], torch.tensor([0., .95, 0., .25, .3325, 0., 0.]))
+            .01, .08, .06, .05)
+        torch.testing.assert_close(swing[:, 0], torch.tensor([0., .90, 0., 0., .315, 0., 0.]))
         torch.testing.assert_close(slip[:, 0], torch.tensor([-8., 0., 0., 0., 0., 0., 0.]))
         torch.testing.assert_close(flight[:, 0], torch.tensor([0., 0., -1., 0., 0., 0., 0.]))
         torch.testing.assert_close(air_time[:, 0], torch.zeros(n))
+        torch.testing.assert_close(high_lift[:, 0], torch.zeros(n))
 
     def test_upward_unloaded_foot_gets_small_lift_before_clearance(self):
         target = torch.tensor([[.22, 0.]]).expand(4, -1)
@@ -51,13 +52,28 @@ class GaitRewardTests(unittest.TestCase):
         root[3] = torch.tensor([-.06, 0.])
         feet = torch.tensor([[[.22, 0., .12], [0., 0., 0.]]]).expand(4, -1, -1)
         load = torch.tensor([[0., 1.], [0., 0.], [0., 1.], [0., 1.]])
-        swing, _, _, _, _, _ = gait_terms(
+        swing, _, _, _, _, _, _ = gait_terms(
             target, root, feet, torch.full((4, 2), .015), torch.zeros(4, 2), load, load > 0,
-            torch.ones(4, 1), .01, .08, .065, .05)
-        torch.testing.assert_close(swing[:, 0], torch.tensor([.05, 0., .0175, 0.]))
+            torch.ones(4, 1), .01, .08, .06, .05)
+        torch.testing.assert_close(swing[:, 0], torch.tensor([.10, 0., .035, 0.]))
 
-    def test_air_time_penalizes_shuffling_and_rewards_full_steps(self):
-        # 0: 0.05s shuffling step (penalized); 1: 0.30s forward step (rewarded);
+    def test_peaked_clearance_and_high_lift_penalize_flamingo_kick(self):
+        # 0: optimal 6 cm swing; 1: excessive 21 cm frog/flamingo kick.
+        x = torch.tensor([.22, 0.])
+        target = x.repeat(2, 1)
+        root = x.repeat(2, 1)
+        feet = torch.tensor([[[.44, 0., 0.], [0., 0., 0.]]]).expand(2, -1, -1)
+        clearance = torch.tensor([[.06, 0.], [.21, 0.]])
+        load = torch.tensor([[0., 1.], [0., 1.]])
+        swing, _, _, _, high_lift, _, _ = gait_terms(
+            target, root, feet, clearance, torch.zeros(2, 2), load, load > 0,
+            torch.ones(2, 1), .01, .08, .06, .05, clearance_min=.015, clearance_max=.11)
+        self.assertGreater(swing[0, 0].item(), .85)
+        self.assertLess(swing[1, 0].item(), .01)
+        torch.testing.assert_close(high_lift[:, 0], torch.tensor([0., -4.]))
+
+    def test_air_time_penalizes_shuffling_and_caps_long_holds(self):
+        # 0: 0.05s shuffling step (penalized); 1: 0.35s long hold (capped at +0.12);
         # 2: 0.30s marching in place (zero positive); 3: stationary command (zero).
         n = 4
         x = torch.tensor([.22, 0.])
@@ -69,12 +85,12 @@ class GaitRewardTests(unittest.TestCase):
         clearance = torch.zeros(n, 2)
         load = torch.full((n, 2), .5)
         touchdown = torch.tensor([[True, False]] * n)
-        last_air = torch.tensor([[.05, 0.], [.30, 0.], [.30, 0.], [.05, 0.]])
-        _, _, _, air_time, _, _ = gait_terms(
+        last_air = torch.tensor([[.05, 0.], [.35, 0.], [.30, 0.], [.05, 0.]])
+        _, _, _, air_time, _, _, _ = gait_terms(
             target, root, feet, clearance, torch.zeros(n, 2), load, load > 0,
-            torch.ones(n, 1), .01, .08, .065, .05,
-            touchdown=touchdown, last_air_time=last_air, clearance_min=.015, air_time_min=.18)
-        torch.testing.assert_close(air_time[:, 0], torch.tensor([-.12, .12, 0., 0.]))
+            torch.ones(n, 1), .01, .08, .06, .05,
+            touchdown=touchdown, last_air_time=last_air, clearance_min=.015, air_time_min=.15)
+        torch.testing.assert_close(air_time[:, 0], torch.tensor([-.10, .12, 0., 0.]))
 
     def test_capsule_clearance_includes_radius_and_tilted_end(self):
         centers = torch.tensor([[[[0., 0., .055]], [[0., 0., .04]]]])
@@ -113,15 +129,21 @@ class GaitRewardTests(unittest.TestCase):
             [[1., 0., 0., 0.], [1., 0., 0., 0.]],
             [[1., 0., 0., 0.], [math.cos(half), 0., math.sin(half), 0.]],
         ])
-        joint_pos = torch.tensor([[0., 0., 0., 0.], [0.5, 0.3, -0.4, 0.2]])
+        joint_pos = torch.tensor([[0., 0., 0., 0., 0., 0.], [0.5, 0.3, -0.4, 0.6, 0.4, -0.2]])
         default_pos = torch.zeros_like(joint_pos)
         robot = SimpleNamespace(
-            joint_names=("hip_pitch_joint", "waist_roll_joint", "waist_pitch_joint", "knee_joint"),
+            joint_names=("left_hip_pitch_joint", "waist_roll_joint", "waist_pitch_joint",
+                         "left_hip_roll_joint", "left_hip_yaw_joint", "left_ankle_roll_joint"),
             data=SimpleNamespace(body_link_quat_w=quats, joint_pos=joint_pos, default_joint_pos=default_pos),
         )
         env = SimpleNamespace(num_envs=2, device="cpu", scene={"robot": robot, "feet_ground_contact": None})
         torch.testing.assert_close(reg(env, "torso_upright"), torch.tensor([0., -0.25]), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(reg(env, "waist_posture"), torch.tensor([0., -(0.3**2 + 0.4**2)]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            reg(env, "leg_alignment"),
+            torch.tensor([0., -(0.5 * 0.6**2 + 0.4**2 + 0.2**2)]),
+            atol=1e-5, rtol=1e-5,
+        )
 
 
 if __name__ == "__main__":

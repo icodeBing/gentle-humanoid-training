@@ -149,17 +149,20 @@ termination:
 
 # mjlab flat-ground gait shaping. The Isaac reward manager reads reward above.
 mjlab_gait:
-  swing_weight: 5.0
+  swing_weight: 2.5
   slip_weight: 1.5
   flight_weight: 1.5
-  air_time_weight: 1.5
+  air_time_weight: 1.0
+  high_lift_weight: 0.5
   full_speed_m_s: 0.08
   clearance_min_m: 0.015
-  clearance_target_m: 0.065
+  clearance_target_m: 0.060
+  clearance_max_m: 0.110
   slip_scale_m_s: 0.05
-  air_time_min_s: 0.18
+  air_time_min_s: 0.15
 
-# mjlab torso/waist posture penalties to prevent leaning/twisting instead of stepping.
+# mjlab torso/waist/leg posture penalties to prevent leaning, twisting or frog-leg splay.
 mjlab_posture:
   torso_upright: {weight: 4.0}
   waist_posture: {weight: 2.0}
+  leg_alignment: {weight: 2.5}
