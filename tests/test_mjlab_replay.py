@@ -141,6 +141,19 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(count, 3)
             self.assertGreater(path.stat().st_size, 1000)
 
+    def test_viser_cli_arguments_and_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "model.pt"
+            ckpt.touch()
+            args = cli.parse_args(["--checkpoint", str(ckpt), "--viser", "--viser-port", "8081"])
+            self.assertTrue(args.viser)
+            self.assertEqual(args.viser_host, "127.0.0.1")
+            self.assertEqual(args.viser_port, 8081)
+            with self.assertRaises(SystemExit):
+                cli.parse_args(["--checkpoint", str(ckpt), "--viser", "--video"])
+            with self.assertRaises(SystemExit):
+                cli.parse_args(["--checkpoint", str(ckpt), "--viser", "--viser-port", "0"])
+
 
 if __name__ == "__main__":
     unittest.main()

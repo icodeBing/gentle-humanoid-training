@@ -23,6 +23,9 @@ def parse_args(argv=None):
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--video", action="store_true", help="Record MP4 without requiring a display")
     parser.add_argument("--play", action="store_true", help="Also open a local MuJoCo window (requires DISPLAY)")
+    parser.add_argument("--viser", action="store_true", help="Launch interactive Viser 3D web viewer for live inference")
+    parser.add_argument("--viser-host", default="127.0.0.1", help="Bind address for Viser server")
+    parser.add_argument("--viser-port", type=int, default=8081, help="Port for Viser server")
     parser.add_argument("--show-force", action="store_true", help="Show physical force arrows and video HUD")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--width", type=int, default=1280)
@@ -62,6 +65,10 @@ def parse_args(argv=None):
         parser.error("Force end must be finite and greater than force start")
     if args.settle_force_mode == "pulse" and args.settle_force_end is None:
         parser.error("Pulse requires --settle-force-end")
+    if not 1 <= args.viser_port <= 65535:
+        parser.error("Viser port must be within 1..65535")
+    if args.viser and (args.play or args.video):
+        parser.error("--viser cannot be combined with --play or --video")
     return args
 
 
@@ -92,8 +99,8 @@ def main():
 
     cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False,
                        gait_enabled=gait_enabled)
-    cfg.auto_reset = False
-    cfg.episode_length_s = max(30., args.duration + .02)
+    cfg.auto_reset = bool(args.viser)
+    cfg.episode_length_s = 3600. if args.viser else max(30., args.duration + .02)
     cfg.viewer.width, cfg.viewer.height = args.width, args.height
     cfg.viewer.max_extra_envs = 0
     # AUTO is a free camera in mjlab 1.6.1: entity_name alone does not
@@ -107,8 +114,24 @@ def main():
 
     class ReplayEnv(ManagerBasedRlEnv):
         def update_visualizers(self, visualizer):
-            if args.show_force:
+            if args.show_force or args.viser:
                 draw_forces(visualizer, self.command_manager.get_term("settle").task, self.scene["robot"])
+
+        def reset(self, *r_args, **r_kwargs):
+            result = super().reset(*r_args, **r_kwargs)
+            if args.viser:
+                self.command_manager.get_term("settle").task.before_update()
+                self.obs_buf = self.observation_manager.compute(update_history=True)
+                return self.obs_buf, result[1]
+            return result
+
+        def get_observations(self):
+            return self.obs_buf
+
+    if args.viser:
+        _run_viser(args, cfg, ReplayEnv, checkpoint, phase,
+                   SettleActor, runner_config, checkpoint_phase, configure_load, policy_input)
+        return
 
     output = args.output_dir or Path("outputs/mjlab/replay") / f"{datetime.now():%Y%m%d_%H%M%S_%f}-{phase}"
     output.mkdir(parents=True, exist_ok=True)
@@ -217,6 +240,110 @@ def main():
         print(f"Video: {(output / 'replay.mp4').resolve()}")
     print(f"Force log: {(output / 'forces.csv').resolve()}")
     print(f"Gait log: {(output / 'gait.csv').resolve()}")
+
+
+def _run_viser(args, cfg, env_cls, checkpoint, phase,
+               actor_cls, runner_config, checkpoint_phase, configure_load, policy_input):
+    import torch
+    import viser
+    from mjlab.viewer import ViserPlayViewer
+
+    env = env_cls(cfg, device=args.device, render_mode=None)
+    server = None
+    try:
+        robot = env.scene["robot"]
+        checkpoint_phase(checkpoint, robot.joint_names)
+        term = env.command_manager.get_term("settle")
+        task = term.task
+        # Default to interactive constant-force mode when launched with --viser and mode=off.
+        if args.settle_force_mode == "off":
+            args.settle_force_mode = "stable"
+            args.settle_force_magnitude = 0.
+            args.settle_force_start = 0.
+            args.settle_force_end = None
+            args.settle_force_ramp = 0.
+        names = configure_load(task, args)
+        term.proprio.noise_enabled = not args.no_sensor_noise
+        obs, _ = env.reset()
+        model_cfg = runner_config(phase)["actor"]
+        for key in ("class_name", "cnn_cfg", "rnn_type", "rnn_hidden_dim", "rnn_num_layers"):
+            model_cfg.pop(key, None)
+        actor = actor_cls(obs, {"actor": ("policy", "priv")}, "actor",
+                          env.action_manager.total_action_dim, **model_cfg).to(args.device).eval()
+        actor.load_state_dict(checkpoint["actor_state_dict"], strict=True)
+
+        def policy(current_obs):
+            with torch.inference_mode():
+                return actor(policy_input(current_obs, phase), stochastic_output=False)
+
+        server = viser.ViserServer(host=args.viser_host, port=args.viser_port, label="G1 SETTLE")
+        init_dir = args.settle_force_direction
+        init_yaw = math.degrees(math.atan2(init_dir[1], init_dir[0])) if (init_dir[0] or init_dir[1]) else 0.
+        body_map = {
+            "left_hand": ["left_wrist_yaw_link"],
+            "right_hand": ["right_wrist_yaw_link"],
+            "both_hands": ["left_wrist_yaw_link", "right_wrist_yaw_link"],
+        }
+        init_body = "both_hands" if names and len(names) >= 2 else (
+            "right_hand" if names and "right" in names[0] else "left_hand"
+        )
+
+        with server.gui.add_folder("SETTLE Interactive Force"):
+            mag_slider = server.gui.add_slider(
+                "Force (N / hand)", min=0.0, max=40.0, step=0.5,
+                initial_value=float(args.settle_force_magnitude if args.settle_force_mode == "stable" else 0.0),
+            )
+            yaw_slider = server.gui.add_slider(
+                "Direction Yaw (deg)", min=-180.0, max=180.0, step=5.0,
+                initial_value=float(round(init_yaw / 5.0) * 5.0),
+            )
+            safe_slider = server.gui.add_slider(
+                "Safe Threshold (N)", min=5.0, max=15.0, step=0.5,
+                initial_value=float(args.settle_safe_force),
+            )
+            body_select = server.gui.add_dropdown(
+                "Force Body", options=tuple(body_map.keys()), initial_value=init_body,
+            )
+            preset_buttons = server.gui.add_button_group(
+                "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "-Y 25N"),
+            )
+
+        def _apply_gui_force(*_):
+            rad = math.radians(float(yaw_slider.value))
+            direction = [math.cos(rad), math.sin(rad), 0.0]
+            task.set_eval_spring(safe_force=float(safe_slider.value), body_names=body_map[body_select.value])
+            task.safe_force_limit[:] = float(safe_slider.value)
+            task.set_eval_stable_force(float(mag_slider.value), direction)
+            task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
+
+        for ctrl in (mag_slider, yaw_slider, safe_slider, body_select):
+            ctrl.on_update(_apply_gui_force)
+
+        @preset_buttons.on_click
+        def _(event):
+            presets = {
+                "0 N": (0.0, yaw_slider.value),
+                "+X 10N": (10.0, 0.0),
+                "+X 25N": (25.0, 0.0),
+                "-X 25N": (25.0, 180.0),
+                "+Y 25N": (25.0, 90.0),
+                "-Y 25N": (25.0, -90.0),
+            }
+            mag, yaw = presets[event.target.value]
+            mag_slider.value = mag
+            yaw_slider.value = yaw
+            _apply_gui_force()
+
+        print(f"[Viser] phase={phase} ({'teacher' if phase == 'train' else 'student'}), checkpoint={args.checkpoint}")
+        print(f"[Viser] server listening on http://{args.viser_host}:{args.viser_port}")
+        print(f"[Viser] local tunnel: ssh -N -L 127.0.0.1:18081:127.0.0.1:{args.viser_port} zjutrobot706")
+        print(f"[Viser] then open http://127.0.0.1:18081 in your browser (Ctrl+C to stop)")
+        viewer = ViserPlayViewer(env, policy, frame_rate=1. / env.step_dt, viser_server=server)
+        viewer.run()
+    finally:
+        if server is not None:
+            server.stop()
+        env.close()
 
 
 if __name__ == "__main__":
