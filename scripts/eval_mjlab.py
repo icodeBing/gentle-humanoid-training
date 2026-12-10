@@ -297,10 +297,22 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
         }
         init_body = next((k for k, v in body_map.items() if names and set(names) == set(v)), "left_hand")
 
+        init_mode = "spring" if args.settle_force_mode in {"spring", "pulse"} else "stable"
         with server.gui.add_folder("SETTLE Interactive Force"):
+            mode_select = server.gui.add_dropdown(
+                "Load Mode", options=("stable", "spring"), initial_value=init_mode,
+            )
             mag_slider = server.gui.add_slider(
                 "Force (N / hand)", min=0.0, max=40.0, step=0.5,
-                initial_value=float(args.settle_force_magnitude if args.settle_force_mode == "stable" else 0.0),
+                initial_value=float(args.settle_force_magnitude if init_mode == "stable" else 0.0),
+            )
+            stiffness_slider = server.gui.add_slider(
+                "Spring Stiffness (N/m)", min=0.0, max=250.0, step=5.0,
+                initial_value=float(args.settle_spring_stiffness),
+            )
+            offset_slider = server.gui.add_slider(
+                "Spring Offset (m)", min=0.0, max=0.30, step=0.01,
+                initial_value=float(args.settle_spring_offset),
             )
             yaw_slider = server.gui.add_slider(
                 "Direction Yaw (deg)", min=-180.0, max=180.0, step=5.0,
@@ -314,30 +326,56 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 "Force Body", options=tuple(body_map.keys()), initial_value=init_body,
             )
             preset_buttons = server.gui.add_button_group(
-                "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "-Y 25N"),
+                "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "Spring 100"),
             )
 
         def _apply_gui_force(*_):
             rad = math.radians(float(yaw_slider.value))
             direction = [math.cos(rad), math.sin(rad), 0.0]
-            task.set_eval_spring(safe_force=float(safe_slider.value), body_names=body_map[body_select.value])
-            task.safe_force_limit[:] = float(safe_slider.value)
-            task.set_eval_stable_force(float(mag_slider.value), direction)
-            task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
+            mode = mode_select.value
+            stiffness = float(stiffness_slider.value)
+            offset = float(offset_slider.value)
+            safe = float(safe_slider.value)
+            bodies = body_map[body_select.value]
+            task.set_eval_spring(
+                stiffness=stiffness if mode == "spring" else None,
+                offset=offset if mode == "spring" else None,
+                direction=direction if mode == "spring" else None,
+                safe_force=safe,
+                body_names=bodies,
+            )
+            task.safe_force_limit[:] = safe
+            if mode == "spring":
+                dir_t = torch.tensor(direction, dtype=torch.float32, device=task.device).reshape(1, 1, 3)
+                task.force_dir_b[:] = dir_t.expand(-1, task.num_force_bodies, -1)
+                task.force_offset[:] = offset
+                task.force_origin_b[:] = task.nominal_hand_b + task.force_dir_b * task.force_offset
+                task.force_kp_nominal[:] = stiffness * task.eval_force_body_mask.reshape(1, -1, 1)
+                task.set_eval_force_schedule("spring", start_s=0.0, end_s=None, ramp_s=0.0)
+            else:
+                task.set_eval_stable_force(float(mag_slider.value), direction)
+                task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
 
-        for ctrl in (mag_slider, yaw_slider, safe_slider, body_select):
+        for ctrl in (mode_select, mag_slider, stiffness_slider, offset_slider, yaw_slider, safe_slider, body_select):
             ctrl.on_update(_apply_gui_force)
 
         @preset_buttons.on_click
         def _(event):
+            if event.target.value == "Spring 100":
+                mode_select.value = "spring"
+                stiffness_slider.value = 100.0
+                offset_slider.value = 0.20
+                yaw_slider.value = 0.0
+                _apply_gui_force()
+                return
             presets = {
                 "0 N": (0.0, yaw_slider.value),
                 "+X 10N": (10.0, 0.0),
                 "+X 25N": (25.0, 0.0),
                 "-X 25N": (25.0, 180.0),
                 "+Y 25N": (25.0, 90.0),
-                "-Y 25N": (25.0, -90.0),
             }
+            mode_select.value = "stable"
             mag, yaw = presets[event.target.value]
             mag_slider.value = mag
             yaw_slider.value = yaw
