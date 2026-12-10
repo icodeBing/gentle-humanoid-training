@@ -122,7 +122,7 @@ reward:
     impact_force_l2: {weight: 0.5, enabled: true, body_names: ".*ankle_roll_link"}
     feet_slip: {weight: 0.5, enabled: true, body_names: ".*ankle_roll_link"}
     joint_vel_l2: {weight: 0.0005, enabled: true, joint_names: ".*"}
-    action_rate_l2: {weight: 0.1, enabled: true}
+    action_rate_l2: {weight: 0.03, enabled: true}
     joint_pos_limits: {weight: 1.0, joint_names: ".*", soft_factor: 0.9, enabled: true}
 
 randomization:
@@ -147,15 +147,16 @@ randomization:
 termination:
   fall_over: {xy_thres: 0.8, z_thres: 0.5}
 
-# Official mjlab Unitree G1 flat-ground gait & lower-body posture design.
+# Official mjlab Unitree G1 flat-ground gait & lower-body posture design
+# (gait weights scaled to match SETTLE's ~25/s total reward and low ~0.22 m/s speed).
 mjlab_gait:
-  clearance_weight: 2.0
-  swing_height_weight: 0.25
-  slip_weight: 0.1
+  clearance_weight: 15.0
+  swing_height_weight: 4.0
+  slip_weight: 2.0
   target_height_m: 0.08
   command_threshold_m_s: 0.05
 
 mjlab_posture:
-  lower_body_pose: {weight: 2.0, walking_threshold: 0.05}
+  lower_body_pose: {weight: 1.0, walking_threshold: 0.05}
   torso_upright: {weight: 2.0}
   torso_ang_vel: {weight: 0.05}

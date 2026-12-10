@@ -7,7 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
-SETTLE_TASK_REVISION = 7  # official mjlab G1 lower-body variable_posture + feet_clearance/swing_height/slip
+SETTLE_TASK_REVISION = 8  # scale official G1 gait weights to SETTLE reward magnitude
 
 
 class Proprioception:
