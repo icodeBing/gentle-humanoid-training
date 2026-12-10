@@ -134,8 +134,9 @@ class LowerBodyVariablePosture:
 
 
 def gait_terms(target, foot_velocity, clearance, sole_speed, contact, peak_heights, first_contact,
-               command_threshold=0.05, target_height=0.08):
-    """Official mjlab G1 flat-ground gait penalties: feet_clearance, feet_swing_height, feet_slip."""
+               command_threshold=0.05, target_height=0.08, last_air_time=None,
+               air_time_min=0.15, root_velocity=None):
+    """Official mjlab G1 flat-ground gait penalties + anti-shuffling air-time gating."""
     target_speed = target.norm(dim=-1)
     active = (target_speed > command_threshold).to(clearance.dtype)
     height = clearance.clamp_min(0.)
@@ -148,12 +149,26 @@ def gait_terms(target, foot_velocity, clearance, sole_speed, contact, peak_heigh
     in_air = ~contact
     new_peaks = torch.where(in_air, torch.maximum(peak_heights, height), peak_heights)
     swing_err = new_peaks / target_height - 1.0
-    swing_height_cost = (swing_err.square() * first_contact.to(clearance.dtype)).sum(dim=-1) * active
+    swing_height_cost = (swing_err.square().clamp_max(4.) * first_contact.to(clearance.dtype)).sum(dim=-1) * active
     next_peaks = torch.where(first_contact, torch.zeros_like(new_peaks), new_peaks)
+
+    # Bidirectional touchdown air-time gating: penalize < air_time_min shuffling, cap reward at +0.12 s.
+    if last_air_time is not None:
+        air_delta = (last_air_time - air_time_min).clamp(-.10, .12) * first_contact.to(clearance.dtype)
+        if root_velocity is not None:
+            direction = target / target_speed.clamp_min(1e-6).unsqueeze(-1)
+            root_fwd = (root_velocity * direction).sum(dim=-1)
+            fwd_progress = (root_fwd / target_speed.clamp_min(command_threshold)).clamp(0., 1.)
+        else:
+            fwd_progress = torch.ones_like(active)
+        air_time = (air_delta.clamp_min(0.).sum(dim=-1) * fwd_progress
+                    + air_delta.clamp_max(0.).sum(dim=-1)) * active
+    else:
+        air_time = torch.zeros_like(active)
 
     # Official feet_slip: sum(sole_xy_speed^2 * in_contact) * active
     slip_cost = (sole_speed.square() * contact.to(clearance.dtype)).sum(dim=-1) * active
-    return -clearance_cost, -swing_height_cost, -slip_cost, new_peaks, next_peaks, active
+    return -clearance_cost, -swing_height_cost, -slip_cost, air_time, new_peaks, next_peaks, active
 
 
 class GaitReward:
@@ -174,7 +189,7 @@ class GaitReward:
             self.peak_heights[env_ids] = 0.
 
     def __call__(self, env, *, clearance_weight, swing_height_weight, slip_weight,
-                 target_height_m, command_threshold_m_s):
+                 target_height_m, command_threshold_m_s, air_time_weight=1.0, air_time_min_s=0.15):
         task = self.task
         target = task._reward_value("velocity", task.root_vel_ref_w)[:, :2]
         clearance, sole_speed, load, contact, foot_velocity = self.feet.sample()
@@ -184,11 +199,19 @@ class GaitReward:
         sensor = self.feet.sensor
         first_contact = sensor.compute_first_contact(env.step_dt)[:, self.feet.sensor_ids]
         last_air_time = sensor.data.last_air_time[:, self.feet.sensor_ids]
-        clearance_r, swing_height_r, slip_r, peaks_at_step, next_peaks, active_f = gait_terms(
+        clearance_r, swing_height_r, slip_r, air_time_r, peaks_at_step, next_peaks, active_f = gait_terms(
             target, foot_velocity, clearance, sole_speed, contact, self.peak_heights,
             first_contact, command_threshold=command_threshold_m_s, target_height=target_height_m,
+            last_air_time=last_air_time, air_time_min=air_time_min_s,
+            root_velocity=task.root_velocity_w()[:, :2],
         )
         self.peak_heights = next_peaks
+        # Normalize single-frame touchdown events by 1/step_dt so their episode
+        # contribution is not shrunk 50x by scale_rewards_by_dt=True.
+        swing_height_rate = swing_height_r / env.step_dt
+        air_time_rate = air_time_r / env.step_dt
+        total = (clearance_weight * clearance_r + swing_height_weight * swing_height_rate
+                 + slip_weight * slip_r + air_time_weight * air_time_rate)
 
         active = active_f > 0
         support = ((load - .10) / .25).clamp(0., 1.) * contact
@@ -202,10 +225,9 @@ class GaitReward:
             ((~contact.any(-1)) & active).sum(),
             moving_td.sum(), (last_air_time * moving_td).sum(),
             (peaks_at_step * moving_td).sum(),
-            (clearance_weight * clearance_r + swing_height_weight * swing_height_r
-             + slip_weight * slip_r)[active].sum() if active.any() else torch.tensor(0., device=env.device),
+            total[active].sum() if active.any() else torch.tensor(0., device=env.device),
         ])
-        return clearance_weight * clearance_r + swing_height_weight * swing_height_r + slip_weight * slip_r
+        return total
 
     def tracking_diagnostics(self):
         s = self.sums

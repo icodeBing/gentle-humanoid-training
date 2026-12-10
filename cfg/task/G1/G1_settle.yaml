@@ -151,8 +151,10 @@ termination:
 # (gait weights scaled to match SETTLE's ~25/s total reward and low ~0.22 m/s speed).
 mjlab_gait:
   clearance_weight: 15.0
-  swing_height_weight: 4.0
+  swing_height_weight: 0.4
   slip_weight: 2.0
+  air_time_weight: 1.0
+  air_time_min_s: 0.15
   target_height_m: 0.08
   command_threshold_m_s: 0.05
 

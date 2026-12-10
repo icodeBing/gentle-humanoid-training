@@ -38,13 +38,17 @@ class GaitRewardTests(unittest.TestCase):
         peaks = torch.tensor([[0., 0.], [0., 0.], [.08, .20], [.20, 0.]])
         first = torch.tensor([[False, False], [False, False], [True, True], [True, False]])
 
-        clr_r, sw_r, slp_r, _, next_peaks, active = gait_terms(
+        last_air = torch.tensor([[0., 0.], [0., 0.], [.05, .25], [.05, 0.]])
+        clr_r, sw_r, slp_r, air_r, _, next_peaks, active = gait_terms(
             target, foot_vel, clearance, sole_speed, contact, peaks, first,
-            command_threshold=.05, target_height=.08,
+            command_threshold=.05, target_height=.08, last_air_time=last_air,
+            air_time_min=.15, root_velocity=target,
         )
         torch.testing.assert_close(clr_r, torch.tensor([0., -.032, 0., 0.]), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(sw_r, torch.tensor([0., 0., -2.25, 0.]), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(slp_r, torch.tensor([0., -.16, 0., 0.]), atol=1e-5, rtol=1e-5)
+        # Env 2: left 0.05s (-0.10) + right 0.25s (+0.10) = 0.0; stationary env 3 = 0.0.
+        torch.testing.assert_close(air_r, torch.tensor([0., 0., 0., 0.]), atol=1e-5, rtol=1e-5)
         # Peak tracked in air for env 0 left foot; reset on landing for env 2.
         torch.testing.assert_close(next_peaks[0], torch.tensor([.08, 0.]))
         torch.testing.assert_close(next_peaks[2], torch.tensor([0., 0.]))
