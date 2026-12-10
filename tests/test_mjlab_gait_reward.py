@@ -103,7 +103,8 @@ class GaitRewardTests(unittest.TestCase):
     def test_official_torso_upright_and_ang_vel_regularization(self):
         tree = ast.parse((Path(__file__).resolve().parents[1] / "gentle_mjlab/env_cfg.py").read_text())
         node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "regularization")
-        task = SimpleNamespace(torso_idx_asset=1, _heading_error=lambda: torch.tensor([[0.0], [math.pi / 4.]]))
+        task = SimpleNamespace(torso_idx_asset=1, foot_asset_ids=[2, 3],
+                               _heading_error=lambda: torch.tensor([[0.0], [math.pi / 4.]]))
         namespace = {"torch": torch, "quat_apply_inverse": quat_apply_inverse, "get_task": lambda env: task}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "env_cfg.py", "exec"), namespace)
         reg = namespace["regularization"]
@@ -116,11 +117,25 @@ class GaitRewardTests(unittest.TestCase):
             [[0., 0., 0.], [0., 0., 5.]],
             [[0., 0., 0.], [1., 2., 5.]],
         ])
-        robot = SimpleNamespace(data=SimpleNamespace(body_link_quat_w=quats, body_link_ang_vel_w=ang_vel))
-        env = SimpleNamespace(num_envs=2, device="cpu", scene={"robot": robot, "feet_ground_contact": None})
+        # Env 0: feet 0.22 m apart (hip width -> 0 penalty); Env 1: feet 0.08 m apart (0.10 m deficit -> -1.0).
+        body_pos = torch.tensor([
+            [[0., 0., 0.], [0., 0., 0.], [0., 0.11, 0.], [0., -0.11, 0.]],
+            [[0., 0., 0.], [0., 0., 0.], [0., 0.04, 0.], [0., -0.04, 0.]],
+        ])
+        root_quat = torch.tensor([[1., 0., 0., 0.], [1., 0., 0., 0.]])
+        robot = SimpleNamespace(data=SimpleNamespace(
+            body_link_quat_w=quats, body_link_ang_vel_w=ang_vel,
+            body_link_pos_w=body_pos, root_link_quat_w=root_quat,
+        ))
+        self_sensor = SimpleNamespace(data=SimpleNamespace(found=torch.tensor([[0], [2]])))
+        env = SimpleNamespace(num_envs=2, device="cpu", scene={
+            "robot": robot, "feet_ground_contact": None, "self_collision": self_sensor,
+        })
         torch.testing.assert_close(reg(env, "torso_upright"), torch.tensor([1.0, math.exp(-0.25 / 0.2)]), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(reg(env, "torso_ang_vel"), torch.tensor([0.0, -5.0]), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(reg(env, "heading_error"), torch.tensor([0.0, -(math.pi / 4.) ** 2]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(reg(env, "feet_min_distance", min_width_m=0.18), torch.tensor([0.0, -1.0]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(reg(env, "self_collisions"), torch.tensor([0.0, -1.0]), atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":

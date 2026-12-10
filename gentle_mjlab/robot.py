@@ -3,7 +3,7 @@
 from copy import deepcopy
 
 from mjlab.asset_zoo.robots.unitree_g1.g1_constants import (
-    FULL_COLLISION_WITHOUT_SELF, get_g1_robot_cfg, get_spec,
+    FULL_COLLISION, get_g1_robot_cfg, get_spec,
 )
 from mjlab.entity import EntityCfg
 
@@ -18,7 +18,7 @@ def settle_spec():
 def robot_cfg():
     cfg = deepcopy(get_g1_robot_cfg())
     cfg.spec_fn = settle_spec
-    cfg.collisions = (deepcopy(FULL_COLLISION_WITHOUT_SELF),)
+    cfg.collisions = (deepcopy(FULL_COLLISION),)
     cfg.init_state = EntityCfg.InitialStateCfg(
         pos=(0.0, 0.0, 0.78),
         joint_pos={

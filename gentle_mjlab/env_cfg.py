@@ -34,7 +34,7 @@ def standing_reward(env, name):
     return value.flatten()
 
 
-def regularization(env, name):
+def regularization(env, name, min_width_m=0.18):
     robot = env.scene["robot"]
     d, sensor = robot.data, env.scene["feet_ground_contact"]
     if name == "survival":
@@ -71,6 +71,16 @@ def regularization(env, name):
         # Unsaturated quadratic yaw-error penalty so large heading drift (e.g. 45 deg
         # under eccentric single-hand pull) retains a strong restoring gradient.
         return -get_task(env)._heading_error().squeeze(-1).square()
+    if name == "feet_min_distance":
+        # Keep left/right feet separated laterally near hip width in pelvis frame.
+        foot_ids = get_task(env).foot_asset_ids
+        pos = d.body_link_pos_w[:, foot_ids]
+        rel_b = quat_apply_inverse(d.root_link_quat_w, pos[:, 0] - pos[:, 1])
+        deficit = (min_width_m - rel_b[:, 1]).clamp_min(0.)
+        return -(deficit / 0.10).square().clamp_max(4.)
+    if name == "self_collisions":
+        self_sensor = env.scene["self_collision"]
+        return -(self_sensor.data.found > 0).float().sum(dim=-1)
     raise KeyError(name)
 
 
@@ -135,7 +145,8 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
                     params={"walking_threshold": params.get("walking_threshold", 0.05)},
                 )
             else:
-                rewards[name] = RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name})
+                extra = {k: v for k, v in params.items() if k != "weight"}
+                rewards[name] = RewardTermCfg(func=regularization, weight=params["weight"], params={"name": name, **extra})
     cfg = ManagerBasedRlEnvCfg(
         seed=seed, decimation=4, episode_length_s=30., scale_rewards_by_dt=True,
         scene=SceneCfg(num_envs=num_envs, extent=3., entities={"robot": robot_cfg()},
@@ -145,8 +156,13 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
                 secondary=ContactMatch(mode="body", pattern="terrain"),
                 fields=("found", "force"), reduce="netforce", num_slots=1,
                 track_air_time=True, history_length=4,
-            ),)),
-        sim=SimulationCfg(njmax=300, nconmax=100, contact_sensor_maxmatch=64,
+            ), ContactSensorCfg(
+                name="self_collision",
+                primary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
+                secondary=ContactMatch(mode="subtree", pattern="pelvis", entity="robot"),
+                fields=("found",), reduce="none", num_slots=1,
+            ))),
+        sim=SimulationCfg(njmax=300, nconmax=150, contact_sensor_maxmatch=64,
                           mujoco=MujocoCfg(timestep=.005, iterations=10, ls_iterations=20)),
         commands={"settle": SettleCommandCfg(resampling_time_range=(1.e9, 1.e9),
             student_train=student_train, curriculum_steps=curriculum_steps)},

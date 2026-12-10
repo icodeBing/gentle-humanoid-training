@@ -163,3 +163,5 @@ mjlab_posture:
   torso_upright: {weight: 2.0}
   torso_ang_vel: {weight: 0.05}
   heading_error: {weight: 4.0}
+  feet_min_distance: {weight: 4.0, min_width_m: 0.18}
+  self_collisions: {weight: 1.0}

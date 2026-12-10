@@ -7,7 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
-SETTLE_TASK_REVISION = 10  # add unsaturated heading_error penalty and stronger heading hold
+SETTLE_TASK_REVISION = 11  # enable full self-collision + hip-width feet_min_distance penalty
 
 
 class Proprioception:
