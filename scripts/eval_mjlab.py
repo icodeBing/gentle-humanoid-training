@@ -244,6 +244,7 @@ def main():
 
 def _run_viser(args, cfg, env_cls, checkpoint, phase,
                actor_cls, runner_config, checkpoint_phase, configure_load, policy_input):
+    import numpy as np
     import torch
     import viser
     from mjlab.viewer import ViserPlayViewer
@@ -272,11 +273,43 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                           env.action_manager.total_action_dim, **model_cfg).to(args.device).eval()
         actor.load_state_dict(checkpoint["actor_state_dict"], strict=True)
 
+        server = viser.ViserServer(host=args.viser_host, port=args.viser_port, label="G1 SETTLE")
+        drag_handle = server.scene.add_transform_controls(
+            "/settle/drag_handle", scale=0.25, disable_rotations=True,
+            depth_test=False, visible=False,
+        )
+        drag_state = {"enabled": False}
+
+        def _selected_body_pos_w():
+            mask = task.eval_force_body_mask
+            asset_ids = task.force_apply_idx_asset[mask]
+            if asset_ids.numel() == 0:
+                asset_ids = task.force_apply_idx_asset[:1]
+            return robot.data.body_com_pos_w[0, asset_ids].mean(dim=0).detach().cpu().numpy()
+
+        def _snap_handle():
+            pos = _selected_body_pos_w()
+            drag_handle.position = (float(pos[0]), float(pos[1]), float(pos[2]))
+
         def policy(current_obs):
+            if drag_state["enabled"]:
+                body_pos = _selected_body_pos_w()
+                handle_pos = np.asarray(drag_handle.position, dtype=np.float64)
+                delta = handle_pos - body_pos
+                stiffness = float(stiffness_slider.value)
+                force_vec = delta * stiffness
+                mag = float(np.linalg.norm(force_vec))
+                if mag > 1e-4:
+                    capped = min(mag, 40.0)
+                    direction = (force_vec / mag).tolist()
+                    task.set_eval_stable_force(capped, direction)
+                    task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
+                else:
+                    task.set_eval_stable_force(0.0, [1.0, 0.0, 0.0])
+                    task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
             with torch.inference_mode():
                 return actor(policy_input(current_obs, phase), stochastic_output=False)
 
-        server = viser.ViserServer(host=args.viser_host, port=args.viser_port, label="G1 SETTLE")
         init_dir = args.settle_force_direction
         init_yaw = math.degrees(math.atan2(init_dir[1], init_dir[0])) if (init_dir[0] or init_dir[1]) else 0.
         body_map = {
@@ -299,6 +332,8 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
 
         init_mode = "spring" if args.settle_force_mode in {"spring", "pulse"} else "stable"
         with server.gui.add_folder("SETTLE Interactive Force"):
+            drag_checkbox = server.gui.add_checkbox("3D Mouse Drag (Grab Gizmo)", initial_value=False)
+            snap_button = server.gui.add_button("Snap / Release Handle")
             mode_select = server.gui.add_dropdown(
                 "Load Mode", options=("stable", "spring"), initial_value=init_mode,
             )
@@ -330,13 +365,17 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             )
 
         def _apply_gui_force(*_):
+            safe = float(safe_slider.value)
+            bodies = body_map[body_select.value]
+            if drag_state["enabled"]:
+                task.set_eval_spring(safe_force=safe, body_names=bodies)
+                task.safe_force_limit[:] = safe
+                return
             rad = math.radians(float(yaw_slider.value))
             direction = [math.cos(rad), math.sin(rad), 0.0]
             mode = mode_select.value
             stiffness = float(stiffness_slider.value)
             offset = float(offset_slider.value)
-            safe = float(safe_slider.value)
-            bodies = body_map[body_select.value]
             task.set_eval_spring(
                 stiffness=stiffness if mode == "spring" else None,
                 offset=offset if mode == "spring" else None,
@@ -356,11 +395,39 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 task.set_eval_stable_force(float(mag_slider.value), direction)
                 task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
 
-        for ctrl in (mode_select, mag_slider, stiffness_slider, offset_slider, yaw_slider, safe_slider, body_select):
+        @drag_checkbox.on_update
+        def _(_):
+            drag_state["enabled"] = bool(drag_checkbox.value)
+            if drag_state["enabled"]:
+                task.set_eval_spring(safe_force=float(safe_slider.value), body_names=body_map[body_select.value])
+                task.safe_force_limit[:] = float(safe_slider.value)
+                _snap_handle()
+                drag_handle.visible = True
+            else:
+                drag_handle.visible = False
+                task.set_eval_stable_force(0.0, [1.0, 0.0, 0.0])
+                task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
+
+        @snap_button.on_click
+        def _(_):
+            if drag_state["enabled"]:
+                _snap_handle()
+
+        @body_select.on_update
+        def _(_):
+            _apply_gui_force()
+            if drag_state["enabled"]:
+                _snap_handle()
+
+        for ctrl in (mode_select, mag_slider, stiffness_slider, offset_slider, yaw_slider, safe_slider):
             ctrl.on_update(_apply_gui_force)
 
         @preset_buttons.on_click
         def _(event):
+            if drag_state["enabled"]:
+                drag_checkbox.value = False
+                drag_state["enabled"] = False
+                drag_handle.visible = False
             if event.target.value == "Spring 100":
                 mode_select.value = "spring"
                 stiffness_slider.value = 100.0
