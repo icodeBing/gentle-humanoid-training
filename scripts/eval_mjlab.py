@@ -283,10 +283,19 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             "left_hand": ["left_wrist_yaw_link"],
             "right_hand": ["right_wrist_yaw_link"],
             "both_hands": ["left_wrist_yaw_link", "right_wrist_yaw_link"],
+            "left_wrist": ["left_wrist_roll_link"],
+            "right_wrist": ["right_wrist_roll_link"],
+            "both_wrists": ["left_wrist_roll_link", "right_wrist_roll_link"],
+            "left_shoulder": ["left_shoulder_yaw_link"],
+            "right_shoulder": ["right_shoulder_yaw_link"],
+            "both_shoulders": ["left_shoulder_yaw_link", "right_shoulder_yaw_link"],
+            "all_upper": [
+                "left_shoulder_yaw_link", "right_shoulder_yaw_link",
+                "left_wrist_roll_link", "right_wrist_roll_link",
+                "left_wrist_yaw_link", "right_wrist_yaw_link",
+            ],
         }
-        init_body = "both_hands" if names and len(names) >= 2 else (
-            "right_hand" if names and "right" in names[0] else "left_hand"
-        )
+        init_body = next((k for k, v in body_map.items() if names and set(names) == set(v)), "left_hand")
 
         with server.gui.add_folder("SETTLE Interactive Force"):
             mag_slider = server.gui.add_slider(
