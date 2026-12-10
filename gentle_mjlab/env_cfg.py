@@ -67,6 +67,10 @@ def regularization(env, name):
         # Official mjlab G1 body_angular_velocity_penalty on torso_link roll/pitch.
         torso_id = get_task(env).torso_idx_asset
         return -d.body_link_ang_vel_w[:, torso_id, :2].square().sum(-1)
+    if name == "heading_error":
+        # Unsaturated quadratic yaw-error penalty so large heading drift (e.g. 45 deg
+        # under eccentric single-hand pull) retains a strong restoring gradient.
+        return -get_task(env)._heading_error().squeeze(-1).square()
     raise KeyError(name)
 
 

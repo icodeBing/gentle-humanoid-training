@@ -114,8 +114,8 @@ reward:
     body_velocity_error: {weight: 2.0}
     body_rest_velocity: {weight: 1.0}
     body_yield_stall: {weight: 4.0}
-    body_heading_tracking: {weight: 1.0}
-    body_yaw_rate: {weight: 1.0}
+    body_heading_tracking: {weight: 3.0}
+    body_yaw_rate: {weight: 0.3}
     yield_step_air_time: {weight: 1.0}
   loco:
     survival: {weight: 1.5, enabled: true}
@@ -162,3 +162,4 @@ mjlab_posture:
   lower_body_pose: {weight: 1.0, walking_threshold: 0.05}
   torso_upright: {weight: 2.0}
   torso_ang_vel: {weight: 0.05}
+  heading_error: {weight: 4.0}
