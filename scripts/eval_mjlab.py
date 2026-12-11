@@ -339,7 +339,9 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             return action
 
         init_dir = args.settle_force_direction
-        init_yaw = math.degrees(math.atan2(init_dir[1], init_dir[0])) if (init_dir[0] or init_dir[1]) else 0.
+        init_xy = math.hypot(init_dir[0], init_dir[1])
+        init_yaw = math.degrees(math.atan2(init_dir[1], init_dir[0])) if init_xy > 1e-6 else 0.
+        init_pitch = math.degrees(math.atan2(init_dir[2], init_xy)) if (init_xy > 1e-6 or init_dir[2]) else 0.
         body_map = {
             "left_hand": ["left_wrist_yaw_link"],
             "right_hand": ["right_wrist_yaw_link"],
@@ -390,6 +392,10 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 "Direction Yaw (deg)", min=-180.0, max=180.0, step=5.0,
                 initial_value=float(round(init_yaw / 5.0) * 5.0),
             )
+            pitch_slider = server.gui.add_slider(
+                "Direction Pitch Up/Down (deg)", min=-90.0, max=90.0, step=5.0,
+                initial_value=float(round(init_pitch / 5.0) * 5.0),
+            )
             safe_slider = server.gui.add_slider(
                 "Safe Threshold (N)", min=5.0, max=15.0, step=0.5,
                 initial_value=float(args.settle_safe_force),
@@ -398,7 +404,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 "Force Body", options=tuple(body_map.keys()), initial_value=init_body,
             )
             preset_buttons = server.gui.add_button_group(
-                "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "Spring 100"),
+                "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "+Z 15N", "-Z 15N", "Spring 100"),
             )
 
         def _apply_gui_force(*_):
@@ -408,8 +414,10 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 task.set_eval_spring(safe_force=safe, body_names=bodies)
                 task.safe_force_limit[:] = safe
                 return
-            rad = math.radians(float(yaw_slider.value))
-            direction = [math.cos(rad), math.sin(rad), 0.0]
+            yaw_rad = math.radians(float(yaw_slider.value))
+            pitch_rad = math.radians(float(pitch_slider.value))
+            cp = math.cos(pitch_rad)
+            direction = [cp * math.cos(yaw_rad), cp * math.sin(yaw_rad), math.sin(pitch_rad)]
             mode = mode_select.value
             stiffness = float(stiffness_slider.value)
             offset = float(offset_slider.value)
@@ -456,7 +464,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             if drag_state["enabled"]:
                 _snap_handle()
 
-        for ctrl in (mode_select, mag_slider, stiffness_slider, offset_slider, yaw_slider, safe_slider):
+        for ctrl in (mode_select, mag_slider, stiffness_slider, offset_slider, yaw_slider, pitch_slider, safe_slider):
             ctrl.on_update(_apply_gui_force)
 
         @preset_buttons.on_click
@@ -470,19 +478,23 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 stiffness_slider.value = 100.0
                 offset_slider.value = 0.20
                 yaw_slider.value = 0.0
+                pitch_slider.value = 0.0
                 _apply_gui_force()
                 return
             presets = {
-                "0 N": (0.0, yaw_slider.value),
-                "+X 10N": (10.0, 0.0),
-                "+X 25N": (25.0, 0.0),
-                "-X 25N": (25.0, 180.0),
-                "+Y 25N": (25.0, 90.0),
+                "0 N": (0.0, yaw_slider.value, pitch_slider.value),
+                "+X 10N": (10.0, 0.0, 0.0),
+                "+X 25N": (25.0, 0.0, 0.0),
+                "-X 25N": (25.0, 180.0, 0.0),
+                "+Y 25N": (25.0, 90.0, 0.0),
+                "+Z 15N": (15.0, 0.0, 90.0),
+                "-Z 15N": (15.0, 0.0, -90.0),
             }
             mode_select.value = "stable"
-            mag, yaw = presets[event.target.value]
+            mag, yaw, pitch = presets[event.target.value]
             mag_slider.value = mag
             yaw_slider.value = yaw
+            pitch_slider.value = pitch
             _apply_gui_force()
 
         print(f"[Viser] phase={phase} ({'teacher' if phase == 'train' else 'student'}), checkpoint={args.checkpoint}")
