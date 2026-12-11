@@ -291,6 +291,8 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             pos = _selected_body_pos_w()
             drag_handle.position = (float(pos[0]), float(pos[1]), float(pos[2]))
 
+        telemetry_state = {"step": 0, "infer_ms": 0.0}
+
         def policy(current_obs):
             if drag_state["enabled"]:
                 body_pos = _selected_body_pos_w()
@@ -307,8 +309,34 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 else:
                     task.set_eval_stable_force(0.0, [1.0, 0.0, 0.0])
                     task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
+            t0 = time.perf_counter()
             with torch.inference_mode():
-                return actor(policy_input(current_obs, phase), stochastic_output=False)
+                action = actor(policy_input(current_obs, phase), stochastic_output=False)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            telemetry_state["infer_ms"] = (
+                dt_ms if telemetry_state["step"] == 0
+                else 0.85 * telemetry_state["infer_ms"] + 0.15 * dt_ms
+            )
+            telemetry_state["step"] += 1
+            if telemetry_state["step"] % 5 == 0:
+                vel = robot.data.root_link_lin_vel_w[0, :2].detach().cpu().tolist()
+                ref = task.root_vel_ref_w[0, :2].detach().cpu().tolist()
+                net_f = task.force_applied_w[0].sum(0).detach().cpu().tolist()
+                v_norm = math.hypot(vel[0], vel[1])
+                r_norm = math.hypot(ref[0], ref[1])
+                f_norm = math.sqrt(net_f[0] ** 2 + net_f[1] ** 2 + net_f[2] ** 2)
+                ms = telemetry_state["infer_ms"]
+                hz = 1000.0 / max(ms, 1e-3)
+                telemetry_html.content = (
+                    '<div style="font-size:0.85em;line-height:1.45;font-family:monospace;'
+                    'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
+                    f'<b>Root Vel:</b> [{vel[0]:+.3f}, {vel[1]:+.3f}] |v|={v_norm:.3f} m/s<br/>'
+                    f'<b>Ref  Vel:</b> [{ref[0]:+.3f}, {ref[1]:+.3f}] |v|={r_norm:.3f} m/s<br/>'
+                    f'<b>Net Force:</b> {f_norm:.1f} N (safe={float(task.safe_force_limit[0, 0]):.1f} N)<br/>'
+                    f'<b>Inference:</b> {ms:.2f} ms ({hz:.0f} Hz)'
+                    '</div>'
+                )
+            return action
 
         init_dir = args.settle_force_direction
         init_yaw = math.degrees(math.atan2(init_dir[1], init_dir[0])) if (init_dir[0] or init_dir[1]) else 0.
@@ -332,6 +360,15 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
 
         init_mode = "spring" if args.settle_force_mode in {"spring", "pulse"} else "stable"
         with server.gui.add_folder("SETTLE Interactive Force"):
+            telemetry_html = server.gui.add_html(
+                '<div style="font-size:0.85em;line-height:1.45;font-family:monospace;'
+                'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
+                '<b>Root Vel:</b> waiting...<br/>'
+                '<b>Ref  Vel:</b> waiting...<br/>'
+                '<b>Net Force:</b> 0.0 N<br/>'
+                '<b>Inference:</b> -- ms (-- Hz)'
+                '</div>'
+            )
             drag_checkbox = server.gui.add_checkbox("3D Mouse Drag (Grab Gizmo)", initial_value=False)
             snap_button = server.gui.add_button("Snap / Release Handle")
             mode_select = server.gui.add_dropdown(
