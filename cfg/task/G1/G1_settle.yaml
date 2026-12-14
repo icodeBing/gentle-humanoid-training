@@ -119,7 +119,7 @@ reward:
     yield_step_air_time: {weight: 1.0}
   loco:
     survival: {weight: 1.5, enabled: true}
-    impact_force_l2: {weight: 0.5, enabled: true, body_names: ".*ankle_roll_link"}
+    impact_force_l2: {weight: 1.5, enabled: true, body_names: ".*ankle_roll_link"}
     feet_slip: {weight: 0.5, enabled: true, body_names: ".*ankle_roll_link"}
     joint_vel_l2: {weight: 0.0005, enabled: true, joint_names: ".*"}
     action_rate_l2: {weight: 0.03, enabled: true}
@@ -165,3 +165,5 @@ mjlab_posture:
   heading_error: {weight: 4.0}
   feet_min_distance: {weight: 4.0, min_width_m: 0.18}
   self_collisions: {weight: 1.0}
+  ankle_torque: {weight: 2.5, torque_limit_nm: 50.0, soft_ratio: 0.35}
+  feet_peak_force: {weight: 2.0, threshold_bw: 1.4}

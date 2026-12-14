@@ -34,7 +34,7 @@ def standing_reward(env, name):
     return value.flatten()
 
 
-def regularization(env, name, min_width_m=0.18):
+def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio=0.35, threshold_bw=1.4):
     robot = env.scene["robot"]
     d, sensor = robot.data, env.scene["feet_ground_contact"]
     if name == "survival":
@@ -81,6 +81,24 @@ def regularization(env, name, min_width_m=0.18):
     if name == "self_collisions":
         self_sensor = env.scene["self_collision"]
         return -(self_sensor.data.found > 0).float().sum(dim=-1)
+    if name == "ankle_torque":
+        # Penalize ankle actuator effort (mild L2 + strong excess above soft_ratio * limit)
+        # to eliminate 48 N·m foot-slap spikes while keeping gentle <18 N·m walking unconstrained.
+        task = get_task(env)
+        ankle_ids = getattr(task, "_ankle_joint_ids", None)
+        if ankle_ids is None:
+            ankle_ids, _ = robot.find_joints(".*ankle.*")
+            task._ankle_joint_ids = ankle_ids
+        ratio = d.qfrc_actuator[:, ankle_ids].abs() / torque_limit_nm
+        excess = (ratio - soft_ratio).clamp_min(0.)
+        return -(ratio.square() + 4.0 * excess.square()).sum(dim=-1).clamp_max(10.)
+    if name == "feet_peak_force":
+        # Penalize substep peak vertical ground reaction force above threshold_bw * BW
+        # on every frame (not only first_contact) so landing slaps are cushioned.
+        weight = env.sim.mj_model.body_mass.sum() * 9.81
+        peak_bw = sensor.data.force_history[..., 2].abs().amax(dim=-1) / weight
+        excess = (peak_bw - threshold_bw).clamp_min(0.)
+        return -excess.square().sum(dim=-1).clamp_max(10.)
     raise KeyError(name)
 
 
