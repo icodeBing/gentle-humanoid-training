@@ -73,7 +73,7 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
         # so RC turns and pull-aligned forward/lateral turns are never fought.
         task = get_task(env)
         err = task._heading_error().squeeze(-1)
-        if task.heading_mode != "follow_pull":
+        if getattr(task, "heading_mode", "fixed") != "follow_pull":
             return -err.square()
         rc_act = task._reward_value("rc_active", task.rc_active)
         turn_align = task._reward_value("turn_align_mode", task.turn_align_mode)
