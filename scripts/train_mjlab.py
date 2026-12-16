@@ -13,6 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phase", choices=("train", "adapt", "finetune"), default="train")
+    parser.add_argument("--student-variant", choices=("implicit", "aux", "oracle"),
+                        help="Default implicit for adaptation, otherwise inherit checkpoint")
+    parser.add_argument("--aux-weight", type=float, help="Adaptation Huber+BCE multiplier (default 0.1)")
     parser.add_argument("--num-envs", type=int, default=1024)
     parser.add_argument("--iterations", type=int, default=30_000)
     parser.add_argument("--steps-per-env", type=int, default=32)
@@ -20,6 +23,7 @@ def parse_args():
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--resume", action="store_true", help="Continue the same phase, including optimizers/curriculum")
     parser.add_argument("--warm-start", action="store_true", help="Load same-phase weights with fresh optimizers after task/reward changes")
+    parser.add_argument("--warm-start-std", type=float, default=0.35, help="Minimum exploration action std after --warm-start (default 0.35; 0 keeps checkpoint std)")
     parser.add_argument("--learning-rate", type=float, help="Initial rate for fresh/warm-start training (cannot override resume)")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--seed", type=int, default=0)
@@ -59,8 +63,18 @@ def main():
     from gentle_mjlab.observations import SETTLE_SCHEMA
 
     torch.set_num_threads(4)
+    checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False) if args.checkpoint else None
+    saved = checkpoint or {}
+    args.student_variant = args.student_variant or saved.get("student_variant", "implicit")
+    if args.phase == "train" and args.student_variant != "implicit":
+        raise ValueError("Student variants start at --phase adapt")
+    if args.aux_weight is not None and (args.student_variant != "aux" or not 0 < args.aux_weight < float("inf")):
+        raise ValueError("--aux-weight requires the aux variant and a positive finite value")
+    if args.aux_weight is None:
+        args.aux_weight = saved.get("aux_weight", 0.1)
     cfg = make_env_cfg(args.num_envs, args.seed, args.phase != "train",
-                       args.iterations * args.steps_per_env, not args.no_randomization)
+                       args.iterations * args.steps_per_env, not args.no_randomization,
+                       student_variant=args.student_variant)
     log_dir = args.log_dir or Path("outputs/mjlab") / f"{datetime.now():%Y-%m-%d_%H-%M-%S}-{args.phase}"
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
@@ -69,13 +83,13 @@ def main():
         ("mjlab", "mujoco", "mujoco-warp", "warp-lang", "rsl-rl-lib", "torch")}, indent=2))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device))
     try:
-        agent = runner_config(args.phase, args.iterations, args.steps_per_env, args.minibatches)
+        agent = runner_config(args.phase, args.iterations, args.steps_per_env, args.minibatches,
+                              args.student_variant, args.aux_weight)
         if args.learning_rate is not None:
             agent["algorithm"]["learning_rate"] = args.learning_rate
         agent["save_interval"], agent["seed"] = args.save_interval, args.seed
         runner = SettleRunner(env, agent, str(log_dir), args.device)
         if args.checkpoint:
-            checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
             if checkpoint.get("settle_schema") != SETTLE_SCHEMA:
                 raise ValueError("Expected SETTLE schema 2 without student root velocity; retrain from teacher. Old mjlab/Isaac checkpoints are incompatible.")
             if checkpoint["joint_names"] != list(env.unwrapped.scene["robot"].joint_names):
@@ -100,10 +114,18 @@ def main():
                     term = env.unwrapped.command_manager.get_term("settle")
                     term.cfg.curriculum_steps = 1
                     term.task.step_schedule(1.)
+                    if args.warm_start_std is not None and args.warm_start_std > 0.0:
+                        dist = runner.alg.actor.distribution
+                        with torch.no_grad():
+                            if hasattr(dist, "std_param"):
+                                dist.std_param.clamp_min_(float(args.warm_start_std))
+                            elif hasattr(dist, "log_std_param"):
+                                lo = torch.log(torch.tensor(float(args.warm_start_std), device=dist.log_std_param.device))
+                                dist.log_std_param.clamp_min_(lo)
         runner.learn(args.iterations, init_at_random_ep_len=False)
         final = log_dir / "checkpoint_final.pt"
         runner.save(str(final))
-        if args.phase != "train":
+        if args.phase != "train" and args.student_variant != "oracle":
             student = runner.alg.get_policy().as_jit().eval().cpu()
             torch.jit.script(student).save(str(log_dir / "student_policy.pt"))
         print(f"SETTLE checkpoint: {final.resolve()}")

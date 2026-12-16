@@ -60,6 +60,7 @@ class Simulation:
         self.root = self.model.body('pelvis').id
         self.feet = [self.model.body(n + '_ankle_roll_link').id for n in ('left', 'right')]
         self.safe = safe
+        self.rc_yaw_rate = 0.0
         self.seed, self.noise = seed, noise
         self.randomize_action, self.fixed_delay = randomize_action, delay
         self.inference_times = []
@@ -188,7 +189,7 @@ class Simulation:
             max_torque = max(max_torque, float(np.max(np.abs(self.data.qfrc_actuator[self.vids]))))
         linear, angular = self.velocity()
         self.obs.update(self.rotation, linear, angular)
-        self.current_obs = self.obs.observation(self.rotation, self.action.buffer, self.safe)
+        self.current_obs = self.obs.observation(self.rotation, self.action.buffer, self.safe, self.rc_yaw_rate)
         if not np.isfinite(self.data.qpos).all() or not np.isfinite(self.current_obs).all():
             raise RuntimeError('Non-finite physics or observation; aborting')
         gravity = self.rotation.T @ [0., 0., -1.]
@@ -276,6 +277,7 @@ def main(argv=None):
     p.add_argument('--output-dir', type=Path)
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--safe', type=float, default=15.)
+    p.add_argument('--rc-yaw-rate', type=float, default=0.0, help='Operator RC yaw-rate command in rad/s (follow_pull mode)')
     p.add_argument('--force-mode', choices=['off', 'stable', 'spring'], default='off')
     p.add_argument('--force-bodies', nargs='+', default=['left_hand_mimic'])
     p.add_argument('--force', type=float, default=10., help='N PER selected body; stable mode')
@@ -305,6 +307,7 @@ def main(argv=None):
         p.error('Require end > start, 2*ramp <= end-start, and nonzero direction')
     sim = Simulation(args.export_dir, args.config, args.xml, args.physics_dt, args.seed, args.safe,
                      args.observation_noise, args.randomize_action, args.delay)
+    sim.rc_yaw_rate = float(args.rc_yaw_rate)
     load = Load(sim, args.force_mode, args.force_bodies, args.force, args.direction,
                 args.start, args.end, args.ramp, args.spring_k, args.spring_offset)
     output = args.output_dir or Path('outputs/sim2sim') / time.strftime('%Y%m%d-%H%M%S')
@@ -332,6 +335,7 @@ def main(argv=None):
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 2.7, 135, -18
             print('[Mouse] Double-left-click a link, then Ctrl+right-drag to push/pull; Shift changes drag plane. Ctrl+left-drag applies torque. Space=pause, R=reset, Q=quit.', flush=True)
             print('[Constant force] B: cycle training points | J: bind selected link | 1/2/3/4: 5/10/15/25N | U/I: -/+1N | X/Y/Z: world axis | V: reverse | F: on/off | 0: release', flush=True)
+            print('[RC Yaw (follow_pull)] A: turn left (+0.6 rad/s) | D: turn right (-0.6 rad/s) | S: stop turn (0.0)', flush=True)
             update_overlay(viewer, sim, False)
             viewer.sync()
         if args.video:
@@ -351,6 +355,15 @@ def main(argv=None):
                     key = keys.get()
                     if key == ord('Q'):
                         quit_requested = True
+                    elif key == ord('A'):
+                        sim.rc_yaw_rate = 0.6
+                        print('[RC Yaw] Turn LEFT (+0.6 rad/s)', flush=True)
+                    elif key == ord('D'):
+                        sim.rc_yaw_rate = -0.6
+                        print('[RC Yaw] Turn RIGHT (-0.6 rad/s)', flush=True)
+                    elif key == ord('S'):
+                        sim.rc_yaw_rate = 0.0
+                        print('[RC Yaw] Stop turn (0.0 rad/s)', flush=True)
                     elif handle_force_key(viewer, sim, key):
                         pass
                     elif key == 32:

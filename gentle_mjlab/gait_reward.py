@@ -124,8 +124,7 @@ class LowerBodyVariablePosture:
 
     def __call__(self, env, walking_threshold=0.05):
         robot = env.scene["robot"]
-        target = self.task._reward_value("velocity", self.task.root_vel_ref_w)[:, :2]
-        target_speed = target.norm(dim=-1)
+        target_speed = self.task.effective_stepping_speed()
         return variable_posture_reward(
             robot.data.joint_pos[:, self.joint_ids],
             robot.data.default_joint_pos[:, self.joint_ids],
@@ -135,10 +134,15 @@ class LowerBodyVariablePosture:
 
 def gait_terms(target, foot_velocity, clearance, sole_speed, contact, peak_heights, first_contact,
                command_threshold=0.05, target_height=0.08, last_air_time=None,
-               air_time_min=0.15, root_velocity=None):
+               air_time_min=0.15, root_velocity=None, target_yaw_rate=None,
+               root_yaw_rate=None, turn_stepping_radius=0.20):
     """Official mjlab G1 flat-ground gait penalties + anti-shuffling air-time gating."""
     target_speed = target.norm(dim=-1)
-    active = (target_speed > command_threshold).to(clearance.dtype)
+    translating = target_speed > command_threshold
+    eff_speed = target_speed
+    if target_yaw_rate is not None:
+        eff_speed = eff_speed + turn_stepping_radius * target_yaw_rate.abs()
+    active = (eff_speed > command_threshold).to(clearance.dtype)
     height = clearance.clamp_min(0.)
 
     # Official feet_clearance: sum(|foot_height - target_height| * ||foot_vel_xy||) * active
@@ -161,7 +165,12 @@ def gait_terms(target, foot_velocity, clearance, sole_speed, contact, peak_heigh
             fwd_progress = (root_fwd / target_speed.clamp_min(command_threshold)).clamp(0., 1.)
         else:
             fwd_progress = torch.ones_like(active)
-        air_time = (air_delta.clamp_min(0.).sum(dim=-1) * fwd_progress
+        if target_yaw_rate is not None and root_yaw_rate is not None:
+            yaw_progress = ((root_yaw_rate * target_yaw_rate) / target_yaw_rate.square().clamp_min(0.15**2)).clamp(0., 1.)
+            progress = torch.where(translating, fwd_progress, yaw_progress)
+        else:
+            progress = fwd_progress
+        air_time = (air_delta.clamp_min(0.).sum(dim=-1) * progress
                     + air_delta.clamp_max(0.).sum(dim=-1)) * active
     else:
         air_time = torch.zeros_like(active)
@@ -204,6 +213,9 @@ class GaitReward:
             first_contact, command_threshold=command_threshold_m_s, target_height=target_height_m,
             last_air_time=last_air_time, air_time_min=air_time_min_s,
             root_velocity=task.root_velocity_w()[:, :2],
+            target_yaw_rate=task._reward_value("target_yaw_rate", task.target_yaw_rate),
+            root_yaw_rate=task.asset.data.root_ang_vel_w[:, 2],
+            turn_stepping_radius=task.turn_stepping_radius,
         )
         self.peak_heights = next_peaks
         # Normalize single-frame touchdown events by 1/step_dt so their episode

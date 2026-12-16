@@ -14,6 +14,8 @@ class Proprioception:
         if tuple(self.terms) not in (TERMS, SENSORLESS_TERMS):
             raise ValueError('Unsupported observation schema/order; expected Isaac threshold SETTLE v3. Matching dimension alone is insufficient.')
         self.default = np.asarray(meta['default_joint_pos'], dtype=np.float64)
+        self.heading_mode = str(meta.get('heading_mode', 'fixed'))
+        self.heading_turn_gain = float(meta.get('heading_turn_gain', 1.2))
         self.heading_reference = initial_rotation[:2, 0].copy()
         self.noise = noise
         self.rng = np.random.default_rng(seed)
@@ -51,11 +53,14 @@ class Proprioception:
             self.history[name] = np.roll(self.history[name], 1, axis=0)
             self.history[name][0] = value
 
-    def observation(self, rotation, actions, safe):
-        current = rotation[:2, 0]
-        ref = self.heading_reference
-        # Source _heading_error is reference minus current heading.
-        angle = np.arctan2(current[0] * ref[1] - current[1] * ref[0], np.dot(current, ref))
+    def observation(self, rotation, actions, safe, rc_yaw_rate=0.0):
+        if self.heading_mode == 'follow_pull':
+            angle = float(np.clip(rc_yaw_rate / max(self.heading_turn_gain, 1e-3), -1.0, 1.0))
+        else:
+            current = rotation[:2, 0]
+            ref = self.heading_reference
+            # Source _heading_error is reference minus current heading.
+            angle = np.arctan2(current[0] * ref[1] - current[1] * ref[0], np.dot(current, ref))
         values = {'command': np.array([safe]), 'heading_command': np.array([np.cos(angle), np.sin(angle)]),
                   'target_joint_pos_obs': self.default, 'target_projected_gravity_b': np.array([0., 0., -1.]),
                   'prev_actions': actions[:self.terms['prev_actions']['steps']].ravel()}

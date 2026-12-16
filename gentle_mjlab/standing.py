@@ -63,6 +63,16 @@ class StandingImpedanceCommand(Command):
         displacement_scale_floor: float = 0.01,
         body_patterns: list[str] = [".*shoulder_yaw_link", ".*wrist_roll_link", ".*hand_mimic"],
         lower_joint_pattern: str = ".*(waist|hip|knee|ankle).*",
+        heading_mode: str = "fixed",
+        pure_axis_probability: float = 0.0,
+        rc_yaw_rate_range: tuple[float, float] = (0.25, 0.80),
+        rc_turn_in_place_probability: float = 0.20,
+        rc_steer_while_pull_probability: float = 0.15,
+        heading_turn_gain: float = 1.2,
+        max_turn_yaw_rate: float = 0.80,
+        backward_enter_deg: float = 125.0,
+        backward_exit_deg: float = 105.0,
+        turn_stepping_radius: float = 0.20,
         **kwargs,
     ):
         super().__init__(env)
@@ -126,6 +136,18 @@ class StandingImpedanceCommand(Command):
             raise ValueError("safe_force_range must stay within 5..15 N")
         self.force_time_range = tuple(int(x) for x in force_time_range)
         self.ramp_time_range = tuple(int(x) for x in ramp_time_range)
+        if heading_mode not in {"fixed", "follow_pull"}:
+            raise ValueError(f"Unknown heading_mode: {heading_mode!r}")
+        self.heading_mode = str(heading_mode)
+        self.pure_axis_probability = float(pure_axis_probability)
+        self.rc_yaw_rate_range = tuple(float(x) for x in rc_yaw_rate_range)
+        self.rc_turn_in_place_probability = float(rc_turn_in_place_probability)
+        self.rc_steer_while_pull_probability = float(rc_steer_while_pull_probability)
+        self.heading_turn_gain = float(heading_turn_gain)
+        self.max_turn_yaw_rate = float(max_turn_yaw_rate)
+        self.backward_enter_deg = float(backward_enter_deg)
+        self.backward_exit_deg = float(backward_exit_deg)
+        self.turn_stepping_radius = float(turn_stepping_radius)
         self.body_mass = float(body_mass)
         self.body_damping = float(body_damping)
         self.body_vel_limit = float(body_vel_limit)
@@ -203,6 +225,15 @@ class StandingImpedanceCommand(Command):
         self.root_height_ref = torch.zeros(self.num_envs, 1, device=self.device)
         self.heading_ref_w = torch.zeros(self.num_envs, 3, device=self.device)
         self.heading_ref_w[:, 0] = 1.0
+        self.hold_heading_w = self.heading_ref_w.clone()
+        self.rc_yaw_rate = torch.zeros(self.num_envs, device=self.device)
+        self.rc_yaw_rate_active = torch.zeros(self.num_envs, device=self.device)
+        self.target_yaw_rate = torch.zeros(self.num_envs, device=self.device)
+        self.pull_angle_error = torch.zeros(self.num_envs, device=self.device)
+        self.rc_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.backward_mode = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.turn_align_mode = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.eval_rc_yaw_rate: float | None = None
         self.metric_sums = torch.zeros(16, device=self.device)
         self.threshold_metric_sums = torch.zeros(6, device=self.device)
         self.contact_sensor = None
@@ -293,6 +324,12 @@ class StandingImpedanceCommand(Command):
             planar_b = direction[:, 0].clone()
             planar_b[:, 2] = 0.0
             planar_b /= planar_b.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+            if self.eval_direction_b is None and self.pure_axis_probability > 0.0:
+                axis_angles = planar_b.new_tensor([0.0, math.pi, 0.5 * math.pi, -0.5 * math.pi])
+                ang = axis_angles[torch.randint(0, 4, (n,), device=self.device)]
+                pure_b = torch.stack((ang.cos(), ang.sin(), torch.zeros_like(ang)), dim=-1)
+                use_pure = (torch.rand(n, 1, device=self.device) < self.pure_axis_probability)
+                planar_b = torch.where(use_pure, pure_b, planar_b)
             planar_w = quat_apply(self.asset.data.root_quat_w[env_ids], planar_b)
             planar_w[:, 2] = 0.0
             planar_w /= planar_w.norm(dim=-1, keepdim=True).clamp_min(1e-6)
@@ -301,6 +338,41 @@ class StandingImpedanceCommand(Command):
             self.constant_force_w[env_ids] = planar_w.unsqueeze(1) * (total / count).unsqueeze(1) * mask
             # Mixed training starts unloaded and ramps in, including at reset.
             self.force_scale[env_ids] = 0.0
+
+        self.rc_yaw_rate[env_ids] = 0.0
+        random_sched = self.eval_force_schedule is None or self.eval_force_schedule["mode"] == "random"
+        if self.heading_mode == "follow_pull" and random_sched:
+            u_rc = torch.rand(n, device=self.device)
+            turn_in_place = u_rc < self.rc_turn_in_place_probability
+            steer_pull = (u_rc >= self.rc_turn_in_place_probability) & (
+                u_rc < self.rc_turn_in_place_probability + self.rc_steer_while_pull_probability
+            )
+            has_rc = turn_in_place | steer_pull
+            if has_rc.any():
+                signs = torch.where(
+                    torch.rand(n, device=self.device) < 0.5,
+                    -torch.ones(n, device=self.device),
+                    torch.ones(n, device=self.device),
+                )
+                lo_w, hi_w = self.rc_yaw_rate_range
+                mags = torch.empty(n, device=self.device).uniform_(lo_w, hi_w)
+                self.rc_yaw_rate[env_ids] = torch.where(has_rc, signs * mags, torch.zeros_like(mags))
+            if turn_in_place.any():
+                clear_load = turn_in_place & (torch.rand(n, device=self.device) < 0.70)
+                if clear_load.any():
+                    cids = env_ids[clear_load]
+                    self.force_enable[cids] = False
+                    self.force_kp[cids] = 0.0
+                    self.constant_force_w[cids] = 0.0
+                keep_light = turn_in_place & ~clear_load
+                if keep_light.any():
+                    lids = env_ids[keep_light]
+                    self.load_is_constant[lids] = True
+                    l_newtons = self.safe_force_limit[lids] * torch.empty(len(lids), 1, device=self.device).uniform_(0.2, 0.7)
+                    l_mask = self.force_enable[lids].to(l_newtons.dtype)
+                    l_dir = self.constant_force_w[lids].sum(dim=1)
+                    l_dir = l_dir / l_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                    self.constant_force_w[lids] = l_dir.unsqueeze(1) * (l_newtons / l_mask.sum(dim=1).clamp_min(1.0)).unsqueeze(1) * l_mask
 
     def _sample_constant_magnitude(self, safe):
         regime = torch.rand_like(safe)
@@ -462,6 +534,63 @@ class StandingImpedanceCommand(Command):
         self.root_vel_ref_w[:] = clamp_norm(
             self.root_vel_ref_w + acceleration * self.env.step_dt, self.body_vel_limit)
         self.root_pos_ref_w[:] = self.asset.data.root_pos_w + self.root_vel_ref_w * self.env.step_dt
+        self._update_heading_arbitration()
+
+    def _current_forward_w(self):
+        forward = torch.zeros_like(self.heading_ref_w)
+        forward[:, 0] = 1.0
+        return quat_apply(self.asset.data.root_quat_w, forward)
+
+    def _update_heading_arbitration(self):
+        current_fwd = self._current_forward_w()
+        heading = torch.atan2(current_fwd[:, 1], current_fwd[:, 0])
+        vel_xy = self.root_vel_ref_w[:, :2]
+        speed = vel_xy.norm(dim=-1)
+        translating = speed > self.moving_speed_threshold
+        if self.eval_rc_yaw_rate is not None:
+            rc_w = torch.full_like(heading, float(self.eval_rc_yaw_rate))
+        else:
+            rc_w = self.rc_yaw_rate * self.force_scale[:, 0]
+        rc_active = rc_w.abs() > 0.05
+        pull_yaw = torch.atan2(vel_xy[:, 1], vel_xy[:, 0])
+        delta_raw = pull_yaw - heading
+        delta_theta = torch.where(
+            translating,
+            torch.atan2(delta_raw.sin(), delta_raw.cos()),
+            torch.zeros_like(heading),
+        )
+        if self.heading_mode == "follow_pull":
+            enter_rad = math.radians(self.backward_enter_deg)
+            exit_rad = math.radians(self.backward_exit_deg)
+            prev_back = self.backward_mode
+            prev_holding = (~self.rc_active) & (~self.turn_align_mode)
+            back_mode = translating & (~rc_active) & (
+                (delta_theta.abs() > enter_rad) | (prev_back & (delta_theta.abs() > exit_rad))
+            )
+            turn_align = translating & (~rc_active) & (~back_mode)
+            auto_wz = (self.heading_turn_gain * delta_theta).clamp(
+                -self.max_turn_yaw_rate, self.max_turn_yaw_rate
+            )
+            target_wz = torch.where(rc_active, rc_w, torch.where(turn_align, auto_wz, torch.zeros_like(rc_w)))
+            refresh_hold = (~prev_holding) | rc_active | turn_align
+            self.hold_heading_w[:] = torch.where(refresh_hold.unsqueeze(-1), current_fwd, self.hold_heading_w)
+            self.backward_mode[:] = back_mode
+            self.turn_align_mode[:] = turn_align
+        else:
+            target_wz = torch.where(rc_active, rc_w, torch.zeros_like(rc_w))
+            self.hold_heading_w[:] = self.heading_ref_w
+            self.backward_mode[:] = False
+            self.turn_align_mode[:] = False
+
+        self.rc_yaw_rate_active[:] = rc_w
+        self.rc_active[:] = rc_active
+        self.target_yaw_rate[:] = target_wz
+        self.pull_angle_error[:] = delta_theta
+
+    def effective_stepping_speed(self):
+        target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
+        target_wz = self._reward_value("target_yaw_rate", self.target_yaw_rate)
+        return target.norm(dim=-1) + self.turn_stepping_radius * target_wz.abs()
 
     def set_eval_spring(
         self,
@@ -737,10 +866,8 @@ class StandingImpedanceCommand(Command):
             (errors * active).sum(), active.sum()])
 
     def _heading_error(self):
-        forward = torch.zeros_like(self.heading_ref_w)
-        forward[:, 0] = 1.0
-        current = quat_apply(self.asset.data.root_quat_w, forward)[:, :2]
-        reference = self.heading_ref_w[:, :2]
+        current = self._current_forward_w()[:, :2]
+        reference = self.hold_heading_w[:, :2] if self.heading_mode == "follow_pull" else self.heading_ref_w[:, :2]
         cross = current[:, 0] * reference[:, 1] - current[:, 1] * reference[:, 0]
         dot = (current * reference).sum(-1)
         return torch.atan2(cross, dot).unsqueeze(-1)
@@ -835,7 +962,9 @@ class StandingImpedanceCommand(Command):
                     hand_position=self.force_keypoint_w, hand_velocity=self.force_keypoint_vel_w,
                     hand_position_b=self.force_keypoint_b, nominal_b=self.nominal_hand_b,
                     enabled=self.force_enable, constant=self._constant_mask(), safe=self.safe_force_limit,
-                    input=self.follow_input_force_w, excess=self.follow_excess_force_w).items()}
+                    input=self.follow_input_force_w, excess=self.follow_excess_force_w,
+                    target_yaw_rate=self.target_yaw_rate, pull_angle_error=self.pull_angle_error,
+                    rc_active=self.rc_active, turn_align_mode=self.turn_align_mode).items()}
                 self._reward_reference_valid[:] = True
         if not self.compliance:
             return
@@ -889,20 +1018,23 @@ class StandingImpedanceCommand(Command):
 
 
     def yield_command(self):
-        """Known task command, not a sensorless force estimate.
-
-        Include heading error so the policy can correct accumulated yaw, not
-        merely stop yaw rate after it has already turned away.
-        """
+        """Known task command, not a sensorless force estimate."""
         velocity_b = quat_apply_inverse(self.asset.data.root_quat_w, self.root_vel_ref_w)
-        heading = self._heading_error()
+        if self.heading_mode == "follow_pull":
+            heading = (self.target_yaw_rate / max(self.heading_turn_gain, 1e-3)).clamp(-1.0, 1.0).unsqueeze(-1)
+        else:
+            heading = self._heading_error()
         return torch.cat([velocity_b, torch.cos(heading), torch.sin(heading)], dim=-1)
 
 
     def heading_command(self):
-        # Relative to the episode's initial heading; independent of unknown
-        # force. Deployment can compute this from its orientation estimator.
-        heading = self._heading_error()
+        # In "fixed" mode: relative to episode initial heading.
+        # In "follow_pull" mode: carries ONLY the operator RC yaw command (0 when centered -> [1, 0]),
+        # so real-robot/sim2sim student deployment needs zero F/T sensors and has zero compass drift.
+        if self.heading_mode == "follow_pull":
+            heading = (self.rc_yaw_rate_active / max(self.heading_turn_gain, 1e-3)).clamp(-1.0, 1.0).unsqueeze(-1)
+        else:
+            heading = self._heading_error()
         return torch.cat([torch.cos(heading), torch.sin(heading)], dim=-1)
 
 
@@ -998,7 +1130,9 @@ class StandingImpedanceCommand(Command):
 
     def body_rest_velocity(self):
         speed = self.root_velocity_w()[:, :2].norm(dim=-1, keepdim=True)
-        return torch.exp(-(speed / 0.08).square()), ~self._moving()
+        target_wz = self._reward_value("target_yaw_rate", self.target_yaw_rate).unsqueeze(-1)
+        sigma = torch.where(target_wz.abs() > 0.15, 0.10, 0.08)
+        return torch.exp(-(speed / sigma).square()), ~self._moving()
 
     def _balance_factor(self):
         height_error = (self.asset.data.root_pos_w[:, 2:3] - self.root_height_ref).abs()
@@ -1021,21 +1155,37 @@ class StandingImpedanceCommand(Command):
         return -(1.0 - progress).clamp(0.0, 2.0), self._moving()
 
     def body_heading_tracking(self):
-        return torch.exp(-(self._heading_error() / 0.25).square())
+        if self.heading_mode == "fixed":
+            return torch.exp(-(self._heading_error() / 0.25).square())
+        target_wz = self._reward_value("target_yaw_rate", self.target_yaw_rate).unsqueeze(-1)
+        pull_err = self._reward_value("pull_angle_error", self.pull_angle_error).unsqueeze(-1)
+        rc_act = self._reward_value("rc_active", self.rc_active).unsqueeze(-1)
+        turn_align = self._reward_value("turn_align_mode", self.turn_align_mode).unsqueeze(-1)
+        holding = (~rc_act) & (~turn_align)
+        wz_err = self.asset.data.root_ang_vel_w[:, 2:3] - target_wz
+        rate_score = torch.exp(-(wz_err / 0.30).square())
+        align_score = torch.exp(-(pull_err / 0.35).square())
+        hold_score = torch.exp(-(self._heading_error() / 0.25).square())
+        orient_score = torch.where(rc_act, torch.ones_like(rate_score), torch.where(turn_align, align_score, hold_score))
+        return 0.65 * rate_score + 0.35 * orient_score
 
     def body_yaw_rate(self):
-        return -self.asset.data.root_ang_vel_w[:, 2:3].square().clamp_max(9.0)
+        target_wz = self._reward_value("target_yaw_rate", self.target_yaw_rate).unsqueeze(-1) if self.heading_mode == "follow_pull" else 0.0
+        return -(self.asset.data.root_ang_vel_w[:, 2:3] - target_wz).square().clamp_max(9.0)
 
     def yield_step_air_time(self):
         touchdown = self.contact_sensor.compute_first_contact(self.env.step_dt)[:, self.foot_sensor_ids]
         air_time = self.contact_sensor.data.last_air_time[:, self.foot_sensor_ids]
         target = self._reward_value("velocity", self.root_vel_ref_w)[:, :2]
+        translating = target.norm(dim=-1, keepdim=True) > self.moving_speed_threshold
         progress = (self.root_velocity_w()[:, :2] * target).sum(-1, keepdim=True)
         progress = progress / target.square().sum(-1, keepdim=True).clamp_min(1e-6)
-        # Reward short steps only when translating in the commanded direction.
-        # Merely hopping or standing on one leg does not earn this term.
+        target_wz = self._reward_value("target_yaw_rate", self.target_yaw_rate).unsqueeze(-1)
+        yaw_progress = (self.asset.data.root_ang_vel_w[:, 2:3] * target_wz) / target_wz.square().clamp_min(0.15**2)
+        active_progress = torch.where(translating, progress, yaw_progress).clamp(0.0, 1.0)
+        stepping = self.effective_stepping_speed().unsqueeze(-1) > self.moving_speed_threshold
         score = ((air_time - 0.12).clamp(0.0, 0.25) * touchdown).sum(-1, keepdim=True)
-        score = score * progress.clamp(0.0, 1.0)
+        score = score * active_progress
         if self.threshold_following:
             score *= self._balance_factor()
-        return score, self._moving()
+        return score, stepping

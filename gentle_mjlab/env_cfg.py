@@ -20,7 +20,7 @@ from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
 from .compat import quat_apply_inverse
-from .observations import critic_error, get_task, proprioception
+from .observations import auxiliary_targets, critic_error, get_task, oracle_velocity, proprioception
 from .gait_reward import GaitReward, LowerBodyVariablePosture
 from .robot import robot_cfg
 from .task import SOURCE_CONFIG, SettleActionCfg, SettleCommandCfg
@@ -68,9 +68,19 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
         torso_id = get_task(env).torso_idx_asset
         return -d.body_link_ang_vel_w[:, torso_id, :2].square().sum(-1)
     if name == "heading_error":
-        # Unsaturated quadratic yaw-error penalty so large heading drift (e.g. 45 deg
-        # under eccentric single-hand pull) retains a strong restoring gradient.
-        return -get_task(env)._heading_error().squeeze(-1).square()
+        # In "fixed" mode: unsaturated quadratic lock to initial heading.
+        # In "follow_pull" mode: Huber lock to latched hold_heading ONLY during rest/rear-backstep
+        # so RC turns and pull-aligned forward/lateral turns are never fought.
+        task = get_task(env)
+        err = task._heading_error().squeeze(-1)
+        if task.heading_mode != "follow_pull":
+            return -err.square()
+        rc_act = task._reward_value("rc_active", task.rc_active)
+        turn_align = task._reward_value("turn_align_mode", task.turn_align_mode)
+        holding = (~rc_act) & (~turn_align)
+        abs_e = err.abs()
+        huber = torch.where(abs_e < 1.0, abs_e.square(), 2.0 * abs_e - 1.0).clamp_max(3.0)
+        return -huber * holding.to(err.dtype)
     if name == "feet_min_distance":
         # Keep left/right feet separated laterally near hip width in pelvis frame.
         foot_ids = get_task(env).foot_asset_ids
@@ -124,7 +134,7 @@ def settle_metric(env, name):
 
 
 def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=500_000,
-                 randomize=True, *, gait_enabled=True):
+                 randomize=True, *, gait_enabled=True, student_variant="implicit", torso_replay=False):
     source = yaml.safe_load(SOURCE_CONFIG.read_text())
     feet = tuple(f"{s}_foot{i}_collision" for s in ("left", "right") for i in range(1, 8))
     events = {"reset_scene": EventTermCfg(func=mdp.reset_scene_to_default, mode="reset")}
@@ -200,4 +210,12 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
         viewer=ViewerConfig(entity_name="robot", body_name="torso_link", distance=3.2,
                             elevation=-15., azimuth=45.),
     )
+    if student_variant == "aux":
+        cfg.observations["aux_target"] = ObservationGroupCfg(
+            terms={"targets": ObservationTermCfg(func=auxiliary_targets)})
+    elif student_variant == "oracle":
+        cfg.observations["oracle_velocity"] = ObservationGroupCfg(
+            terms={"velocity": ObservationTermCfg(func=oracle_velocity)})
+    if torso_replay:
+        cfg.commands["settle"].torso_replay = True
     return cfg

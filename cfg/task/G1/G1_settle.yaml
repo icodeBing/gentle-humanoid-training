@@ -51,6 +51,17 @@ command:
   tracking_sigma: 0.18
   moving_speed_threshold: 0.01
   tracking_tolerance: 0.05
+  # Human-like pull-aligned heading with RC yaw override (set "fixed" for legacy locked heading).
+  heading_mode: follow_pull
+  pure_axis_probability: 0.45
+  rc_yaw_rate_range: [0.25, 0.80]
+  rc_turn_in_place_probability: 0.20
+  rc_steer_while_pull_probability: 0.15
+  heading_turn_gain: 1.2
+  max_turn_yaw_rate: 0.80
+  backward_enter_deg: 125.0
+  backward_exit_deg: 105.0
+  turn_stepping_radius: 0.20
 
 action:
   _target_: active_adaptation.envs.mdp.action.JointPosition

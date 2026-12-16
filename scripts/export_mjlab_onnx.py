@@ -87,6 +87,8 @@ def export_onnx(checkpoint_path: Path, output_dir: Path, student_jit_path: Path 
     ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
     if ckpt.get("settle_schema") != 2:
         raise ValueError(f"Expected settle_schema=2, got {ckpt.get('settle_schema')!r}")
+    if ckpt.get("student_variant") == "oracle":
+        raise ValueError("Oracle uses privileged velocity and cannot be deployed sensorlessly")
     phase = ckpt.get("settle_phase")
     if phase not in ("adapt", "finetune"):
         raise ValueError(f"Sim2sim requires an adapt/finetune student checkpoint, got phase={phase!r}")
@@ -164,6 +166,8 @@ def export_onnx(checkpoint_path: Path, output_dir: Path, student_jit_path: Path 
         "normalization_included": True,
         "deterministic": True,
         "root_velocity_point": "link",
+        "heading_mode": str(cfg.get("command", {}).get("heading_mode", "fixed")),
+        "heading_turn_gain": float(cfg.get("command", {}).get("heading_turn_gain", 1.2)),
         "control_dt": 0.02,
         "isaac_physics_dt": 0.005,
         "joint_names": joint_names,

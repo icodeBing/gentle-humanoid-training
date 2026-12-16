@@ -19,6 +19,7 @@ SOURCE_CONFIG = Path(__file__).resolve().parents[1] / "cfg/task/G1/G1_settle.yam
 @dataclass(kw_only=True)
 class SettleCommandCfg(CommandTermCfg):
     student_train: bool = False
+    torso_replay: bool = False
     curriculum_steps: int = 500_000
 
     def build(self, env):
@@ -41,6 +42,11 @@ class SettleCommand(CommandTerm):
         params.pop("_target_")
         params["student_train"] = cfg.student_train
         params["body_patterns"] = [".*shoulder_yaw_link", ".*wrist_roll_link", ".*wrist_yaw_link"]
+        if cfg.torso_replay:
+            # Stable student replay only. Keep six sites and both hand indices
+            # available without changing the training distribution or physics.
+            params["body_patterns"] = ["torso_link$", "right_shoulder_yaw_link$",
+                                       ".*wrist_roll_link", ".*wrist_yaw_link"]
         self.task = StandingImpedanceCommand(bridge, **params)
         self.task.foot_asset_ids = feet
         self.pending = torch.ones(self.num_envs, dtype=torch.bool, device=self.device)
@@ -62,8 +68,12 @@ class SettleCommand(CommandTerm):
         c.nominal_initialized[env_ids] = False
         c._reward_reference_valid[env_ids] = False
         for value in (c.root_vel_ref_w, c.follow_input_force_w, c.follow_excess_force_w,
-                      c.force_applied_w, c.force_applied_b, c._cum_error, c.eval_force_step):
+                      c.force_applied_w, c.force_applied_b, c._cum_error, c.eval_force_step,
+                      c.rc_yaw_rate, c.rc_yaw_rate_active, c.target_yaw_rate, c.pull_angle_error):
             value[env_ids] = 0
+        c.rc_active[env_ids] = False
+        c.backward_mode[env_ids] = False
+        c.turn_align_mode[env_ids] = False
         return {}
 
     def _initialize(self, ids):
@@ -74,6 +84,7 @@ class SettleCommand(CommandTerm):
         forward = torch.zeros(len(ids), 3, device=self.device)
         forward[:, 0] = 1.0
         c.heading_ref_w[ids] = quat_apply(c.asset.data.root_quat_w[ids], forward)
+        c.hold_heading_w[ids] = c.heading_ref_w[ids]
         c.force_reset(ids)
         c.force_kp[ids] = 0
         c.force_expected_w[ids] = 0
