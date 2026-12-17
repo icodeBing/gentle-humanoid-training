@@ -88,3 +88,19 @@ def proprioception(env, privileged=False):
 
 def critic_error(env):
     return get_task(env)._cum_error
+
+
+def auxiliary_targets(env):
+    """Last applied interaction resultant and current link velocity in the root frame."""
+    c = get_task(env)
+    force_w = c.force_applied_w.sum(dim=1)
+    force_b = quat_apply_inverse(c.asset.data.root_quat_w, force_w)
+    # The task thresholds horizontal world force, even when the pelvis tilts.
+    # before_update() may already have sampled the NEXT event's safe limit.
+    safe = c._reward_value("safe", c.safe_force_limit)
+    over = force_w[:, :2].norm(dim=-1, keepdim=True) > safe
+    return torch.cat((force_b, c.asset.data.root_lin_vel_b[:, :2], over), dim=-1)
+
+
+def oracle_velocity(env):
+    return get_task(env).asset.data.root_lin_vel_b

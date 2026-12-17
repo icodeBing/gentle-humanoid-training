@@ -45,10 +45,12 @@ def replay_gait_enabled(saved, current, checkpoint):
     return True
 
 
-def policy_input(obs, phase):
+def policy_input(obs, phase, variant="implicit"):
     # Never accidentally evaluate a teacher via the student estimator.
     if phase == "train":
         return {"policy": obs["policy"], "priv": obs["priv"]}
+    if variant == "oracle":
+        return {"policy": obs["policy"], "oracle_velocity": obs["oracle_velocity"]}
     return {"policy": obs["policy"]}
 
 
@@ -205,3 +207,32 @@ def hud_lines(time_s, phase, task, robot, reference):
 
 def frame_count(duration, dt):
     return max(1, math.ceil(duration / dt - 1e-9))
+
+
+def save_auxiliary_trace(path, times, targets, predictions):
+    """Single-env, post-step samples. Undefined scores/delays remain null."""
+    true, pred = np.asarray(targets), np.asarray(predictions)
+    axes = ("fx_N", "fy_N", "fz_N", "vx_m_s", "vy_m_s", "over_safe")
+    if not np.isfinite(pred).all():
+        raise FloatingPointError("Non-finite auxiliary predictions")
+    with Path(path).open("x", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["time_s", *["true_" + k for k in axes], *["pred_" + k for k in axes]])
+        for t, y, p in zip(times, true, pred):
+            writer.writerow([t, *y, *p])
+    rms = np.sqrt(np.mean((true[:, :5] - pred[:, :5]) ** 2, axis=0))
+    actual, detected = true[:, 5] > .5, pred[:, 5] >= .5
+    tp = int((actual & detected).sum())
+    denom = int(actual.sum() + detected.sum())
+    # A high prediction carried over from before onset is not a detection.
+    rises = detected & ~np.r_[False, detected[:-1]]
+    events = []
+    for start in np.flatnonzero(actual & ~np.r_[False, actual[:-1]]):
+        stop = start + 1
+        while stop < len(times) and actual[stop]:
+            stop += 1
+        hits = np.flatnonzero(rises[start:stop])
+        delay = times[start + hits[0]] - times[start] if len(hits) else None
+        events.append(dict(first_positive_sample_s=times[start], delay_s=delay))
+    return dict(rmse=dict(zip(axes, rms.tolist())), over_safe_f1=2 * tp / denom if denom else None,
+                positives=int(actual.sum()), predicted_positives=int(detected.sum()), tp=tp, events=events)

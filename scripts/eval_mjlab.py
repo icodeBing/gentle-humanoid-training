@@ -86,19 +86,23 @@ def main():
     from gentle_mjlab.gait_recording import GaitLog
     from gentle_mjlab.gait_reward import GaitFeet
     from gentle_mjlab.replay import (ReplayLog, VideoWriter, checkpoint_phase, configure_load,
-                                    draw_forces, frame_count, hud_lines, policy_input, replay_gait_enabled)
+                                    draw_forces, frame_count, hud_lines, policy_input, replay_gait_enabled, save_auxiliary_trace)
     from gentle_mjlab.task import SOURCE_CONFIG
 
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
     # Validate schema/phase before allocating simulation/renderer resources.
     phase = checkpoint_phase(checkpoint, checkpoint.get("joint_names", []) if isinstance(checkpoint, dict) else [])
+    variant = checkpoint.get("student_variant", "implicit")
+    torso = "torso_link" in (args.settle_force_bodies or [])
+    if torso and (phase == "train" or args.settle_force_mode != "stable" or len(args.settle_force_bodies) != 1):
+        raise ValueError("torso_link requires a student and a single-site stable load")
     saved_task = args.checkpoint.parent / "task.yaml"
     saved = yaml.safe_load(saved_task.read_text()) if saved_task.is_file() else None
     current = yaml.safe_load(SOURCE_CONFIG.read_text())
     gait_enabled = replay_gait_enabled(saved, current, checkpoint)
 
     cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False,
-                       gait_enabled=gait_enabled)
+                       gait_enabled=gait_enabled, student_variant=variant, torso_replay=torso)
     cfg.auto_reset = bool(args.viser)
     cfg.episode_length_s = 3600. if args.viser else max(30., args.duration + .02)
     cfg.viewer.width, cfg.viewer.height = args.width, args.height
@@ -136,7 +140,7 @@ def main():
     output = args.output_dir or Path("outputs/mjlab/replay") / f"{datetime.now():%Y%m%d_%H%M%S_%f}-{phase}"
     output.mkdir(parents=True, exist_ok=True)
     # Never silently replace a previous recording/log in an explicit directory.
-    for filename in ("forces.csv", "gait.csv", "gait.json", "replay.mp4", "summary.json", "args.json"):
+    for filename in ("auxiliary.csv", "forces.csv", "gait.csv", "gait.json", "replay.mp4", "summary.json", "args.json"):
         if (output / filename).exists():
             raise FileExistsError(f"Replay output already exists: {output / filename}; choose a new --output-dir")
     (output / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
@@ -145,6 +149,7 @@ def main():
     steps = 0
     terminated = truncated = False
     reward_sum = 0.
+    times, targets, predictions = [], [], []
     stop_reason = "duration"
     try:
         robot = env.scene["robot"]
@@ -159,7 +164,7 @@ def main():
         # Recompute after changing references; our histories live in Proprioception
         # and are not advanced by observation-manager computation.
         obs = env.observation_manager.compute(update_history=True)
-        model_cfg = runner_config(phase)["actor"]
+        model_cfg = runner_config(phase, student_variant=variant)["actor"]
         for key in ("class_name", "cnn_cfg", "rnn_type", "rnn_hidden_dim", "rnn_num_layers"):
             model_cfg.pop(key, None)
         actor = SettleActor(obs, {"actor": ("policy", "priv")}, "actor",
@@ -186,7 +191,7 @@ def main():
                 started = time.monotonic()
                 reference = c.root_vel_ref_w.clone()
                 reference_state = log.capture(c)
-                action = actor(policy_input(obs, phase), stochastic_output=False)
+                action = actor(policy_input(obs, phase, variant), stochastic_output=False)
                 gait.begin_step()
                 obs, reward, terminations, timeouts, _ = env.step(action)
                 if not all(torch.isfinite(v).all() for v in obs.values()) or not torch.isfinite(reward).all():
@@ -194,6 +199,10 @@ def main():
                 terminated, truncated = bool(terminations[0]), bool(timeouts[0])
                 steps = step + 1
                 elapsed = steps * env.step_dt
+                if variant == "aux":
+                    times.append(elapsed)
+                    targets.append(obs["aux_target"][0].tolist())
+                    predictions.append(actor.predict_aux(obs["policy"])[0].tolist())
                 reward_sum += float(reward[0])
                 log.write(elapsed, c, robot, reference, float(reward[0]), terminated, truncated, reference_state)
                 gait.write(step, terminated, truncated)
@@ -230,10 +239,12 @@ def main():
         if gait:
             gait.close()
         env.close()
-    summary = dict(phase=phase, checkpoint=str(args.checkpoint.resolve()), steps=steps,
+    summary = dict(phase=phase, student_variant=variant, checkpoint=str(args.checkpoint.resolve()), steps=steps,
         duration_s=steps * env.step_dt, stop_reason=stop_reason, terminated=terminated,
         truncated=truncated, reward_sum=reward_sum, seed=args.seed,
         video_frames=video.frames if video else 0, gait_rows=gait.rows if gait else 0)
+    if times:
+        summary["auxiliary"] = save_auxiliary_trace(output / "auxiliary.csv", times, targets, predictions)
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if video:
@@ -249,6 +260,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
     import viser
     from mjlab.viewer import ViserPlayViewer
 
+    variant = checkpoint.get("student_variant", "implicit")
     env = env_cls(cfg, device=args.device, render_mode=None)
     server = None
     try:
@@ -266,7 +278,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
         names = configure_load(task, args)
         term.proprio.noise_enabled = not args.no_sensor_noise
         obs, _ = env.reset()
-        model_cfg = runner_config(phase)["actor"]
+        model_cfg = runner_config(phase, student_variant=variant)["actor"]
         for key in ("class_name", "cnn_cfg", "rnn_type", "rnn_hidden_dim", "rnn_num_layers"):
             model_cfg.pop(key, None)
         actor = actor_cls(obs, {"actor": ("policy", "priv")}, "actor",
@@ -311,7 +323,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                     task.set_eval_force_schedule("stable", start_s=0.0, end_s=None, ramp_s=0.0)
             t0 = time.perf_counter()
             with torch.inference_mode():
-                action = actor(policy_input(current_obs, phase), stochastic_output=False)
+                action = actor(policy_input(current_obs, phase, variant), stochastic_output=False)
             dt_ms = (time.perf_counter() - t0) * 1000.0
             telemetry_state["infer_ms"] = (
                 dt_ms if telemetry_state["step"] == 0
