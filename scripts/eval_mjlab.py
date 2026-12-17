@@ -304,8 +304,27 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             drag_handle.position = (float(pos[0]), float(pos[1]), float(pos[2]))
 
         telemetry_state = {"step": 0, "infer_ms": 0.0}
+        heading_state = {"target_active": False, "target_rad": 0.0}
+
+        def _body_yaw_rad():
+            fwd = task._current_forward_w()[0].detach().cpu().tolist()
+            return math.atan2(fwd[1], fwd[0])
 
         def policy(current_obs):
+            if heading_state["target_active"] and getattr(task, "heading_mode", "fixed") == "follow_pull":
+                cur_yaw = _body_yaw_rad()
+                err = math.atan2(
+                    math.sin(heading_state["target_rad"] - cur_yaw),
+                    math.cos(heading_state["target_rad"] - cur_yaw),
+                )
+                if abs(err) < math.radians(3.0):
+                    heading_state["target_active"] = False
+                    task.eval_rc_yaw_rate = 0.0
+                    rc_yaw_slider.value = 0.0
+                else:
+                    gain = float(getattr(task, "heading_turn_gain", 1.0))
+                    max_wz = float(getattr(task, "max_turn_yaw_rate", 0.8))
+                    task.eval_rc_yaw_rate = max(-max_wz, min(max_wz, gain * err))
             if drag_state["enabled"]:
                 body_pos = _selected_body_pos_w()
                 handle_pos = np.asarray(drag_handle.position, dtype=np.float64)
@@ -339,11 +358,15 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 f_norm = math.sqrt(net_f[0] ** 2 + net_f[1] ** 2 + net_f[2] ** 2)
                 ms = telemetry_state["infer_ms"]
                 hz = 1000.0 / max(ms, 1e-3)
+                body_yaw_deg = math.degrees(_body_yaw_rad())
+                rc_wz = float(task.eval_rc_yaw_rate or 0.0)
+                h_mode = getattr(task, "heading_mode", "fixed")
                 telemetry_html.content = (
                     '<div style="font-size:0.85em;line-height:1.45;font-family:monospace;'
                     'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
                     f'<b>Root Vel:</b> [{vel[0]:+.3f}, {vel[1]:+.3f}] |v|={v_norm:.3f} m/s<br/>'
                     f'<b>Ref  Vel:</b> [{ref[0]:+.3f}, {ref[1]:+.3f}] |v|={r_norm:.3f} m/s<br/>'
+                    f'<b>Body Yaw:</b> {body_yaw_deg:+.1f} deg | RC wz: {rc_wz:+.2f} rad/s ({h_mode})<br/>'
                     f'<b>Net Force:</b> {f_norm:.1f} N (safe={float(task.safe_force_limit[0, 0]):.1f} N)<br/>'
                     f'<b>Inference:</b> {ms:.2f} ms ({hz:.0f} Hz)'
                     '</div>'
@@ -417,6 +440,18 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             )
             preset_buttons = server.gui.add_button_group(
                 "Quick Force", options=("0 N", "+X 10N", "+X 25N", "-X 25N", "+Y 25N", "+Z 15N", "-Z 15N", "Spring 100"),
+            )
+        with server.gui.add_folder("Self-Rotation / Heading"):
+            rc_yaw_slider = server.gui.add_slider(
+                "RC Yaw Rate (rad/s)", min=-0.8, max=0.8, step=0.05,
+                initial_value=float(getattr(task, "eval_rc_yaw_rate", None) or 0.0),
+            )
+            heading_slider = server.gui.add_slider(
+                "Target Heading (deg)", min=-180.0, max=180.0, step=5.0,
+                initial_value=0.0,
+            )
+            turn_buttons = server.gui.add_button_group(
+                "Quick Turn", options=("Turn Left", "Stop Turn", "Turn Right", "Zero Heading"),
             )
 
         def _apply_gui_force(*_):
@@ -508,6 +543,58 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             yaw_slider.value = yaw
             pitch_slider.value = pitch
             _apply_gui_force()
+
+        def _apply_target_heading(deg):
+            rad = math.radians(float(deg))
+            heading_state["target_rad"] = rad
+            vec = torch.tensor([[math.cos(rad), math.sin(rad), 0.0]], dtype=torch.float32, device=task.device)
+            task.heading_ref_w[:] = vec
+            if getattr(task, "heading_mode", "fixed") == "follow_pull":
+                heading_state["target_active"] = True
+            else:
+                heading_state["target_active"] = False
+                if hasattr(task, "hold_heading_w"):
+                    task.hold_heading_w[:] = vec
+
+        @rc_yaw_slider.on_update
+        def _(_):
+            heading_state["target_active"] = False
+            task.eval_rc_yaw_rate = float(rc_yaw_slider.value)
+
+        @heading_slider.on_update
+        def _(_):
+            _apply_target_heading(heading_slider.value)
+
+        @turn_buttons.on_click
+        def _(event):
+            choice = event.target.value
+            if choice == "Turn Left":
+                heading_state["target_active"] = False
+                if getattr(task, "heading_mode", "fixed") == "follow_pull":
+                    rc_yaw_slider.value = 0.6
+                    task.eval_rc_yaw_rate = 0.6
+                else:
+                    new_deg = ((float(heading_slider.value) + 30.0 + 180.0) % 360.0) - 180.0
+                    heading_slider.value = new_deg
+                    _apply_target_heading(new_deg)
+            elif choice == "Turn Right":
+                heading_state["target_active"] = False
+                if getattr(task, "heading_mode", "fixed") == "follow_pull":
+                    rc_yaw_slider.value = -0.6
+                    task.eval_rc_yaw_rate = -0.6
+                else:
+                    new_deg = ((float(heading_slider.value) - 30.0 + 180.0) % 360.0) - 180.0
+                    heading_slider.value = new_deg
+                    _apply_target_heading(new_deg)
+            elif choice == "Stop Turn":
+                heading_state["target_active"] = False
+                rc_yaw_slider.value = 0.0
+                task.eval_rc_yaw_rate = 0.0
+            elif choice == "Zero Heading":
+                rc_yaw_slider.value = 0.0
+                task.eval_rc_yaw_rate = 0.0
+                heading_slider.value = 0.0
+                _apply_target_heading(0.0)
 
         print(f"[Viser] phase={phase} ({'teacher' if phase == 'train' else 'student'}), checkpoint={args.checkpoint}")
         print(f"[Viser] server listening on http://{args.viser_host}:{args.viser_port}")
