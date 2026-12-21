@@ -16,7 +16,7 @@ G1_STD_STANDING = {r".*": 0.05}
 G1_STD_WALKING = {
     r".*hip_pitch.*": 0.30,
     r".*hip_roll.*": 0.15,
-    r".*hip_yaw.*": 0.15,
+    r".*hip_yaw.*": 0.10,
     r".*knee.*": 0.35,
     r".*ankle_pitch.*": 0.25,
     r".*ankle_roll.*": 0.10,

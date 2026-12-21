@@ -547,10 +547,12 @@ class StandingImpedanceCommand(Command):
         vel_xy = self.root_vel_ref_w[:, :2]
         speed = vel_xy.norm(dim=-1)
         translating = speed > self.moving_speed_threshold
-        if self.eval_rc_yaw_rate is not None:
+        if getattr(self, "eval_rc_yaw_rate", None) is not None:
             rc_w = torch.full_like(heading, float(self.eval_rc_yaw_rate))
-        else:
+        elif hasattr(self, "rc_yaw_rate"):
             rc_w = self.rc_yaw_rate * self.force_scale[:, 0]
+        else:
+            return
         rc_active = rc_w.abs() > 0.05
         pull_yaw = torch.atan2(vel_xy[:, 1], vel_xy[:, 0])
         delta_raw = pull_yaw - heading
@@ -1031,7 +1033,7 @@ class StandingImpedanceCommand(Command):
         # In "fixed" mode: relative to episode initial heading.
         # In "follow_pull" mode: carries ONLY the operator RC yaw command (0 when centered -> [1, 0]),
         # so real-robot/sim2sim student deployment needs zero F/T sensors and has zero compass drift.
-        if self.heading_mode == "follow_pull":
+        if getattr(self, "heading_mode", "fixed") == "follow_pull":
             heading = (self.rc_yaw_rate_active / max(self.heading_turn_gain, 1e-3)).clamp(-1.0, 1.0).unsqueeze(-1)
         else:
             heading = self._heading_error()

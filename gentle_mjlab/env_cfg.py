@@ -19,7 +19,7 @@ from mjlab.sim import MujocoCfg, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.viewer import ViewerConfig
 
-from .compat import quat_apply_inverse
+from .compat import quat_apply, quat_apply_inverse
 from .observations import auxiliary_targets, critic_error, get_task, oracle_velocity, proprioception
 from .gait_reward import GaitReward, LowerBodyVariablePosture
 from .robot import robot_cfg
@@ -34,7 +34,10 @@ def standing_reward(env, name):
     return value.flatten()
 
 
-def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio=0.35, threshold_bw=1.4):
+def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio=0.35, threshold_bw=1.4,
+                   toe_in_mult=2.0, max_err_rad=0.5, std=0.25, pos_scale=1.2, quad_scale=2.0,
+                   yaw_weight=0.8, wrist_weight=1.2, comfort_limit_rad=0.55, comfort_weight=1.5,
+                   wrist_mult=2.0):
     robot = env.scene["robot"]
     d, sensor = robot.data, env.scene["feet_ground_contact"]
     if name == "survival":
@@ -109,6 +112,96 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
         peak_bw = sensor.data.force_history[..., 2].abs().amax(dim=-1) / weight
         excess = (peak_bw - threshold_bw).clamp_min(0.)
         return -excess.square().sum(dim=-1).clamp_max(10.)
+    if name == "feet_yaw_alignment":
+        # Align both feet parallel to the pelvis forward axis to eliminate pigeon-toeing
+        # (especially asymmetric toe-in). Relax gently during active yaw turns.
+        task = get_task(env)
+        foot_ids = task.foot_asset_ids
+        foot_quat = d.body_link_quat_w[:, foot_ids]
+        fwd_local = torch.tensor((1., 0., 0.), device=env.device, dtype=foot_quat.dtype).expand_as(foot_quat[..., :3])
+        foot_fwd_w = quat_apply(foot_quat, fwd_local)
+        root_q = d.root_link_quat_w[:, None, :].expand_as(foot_quat)
+        foot_fwd_b = quat_apply_inverse(root_q, foot_fwd_w)
+        foot_yaw = torch.atan2(foot_fwd_b[..., 1], foot_fwd_b[..., 0])
+        # Left foot (0): negative yaw = toe-in; right foot (1): positive yaw = toe-in.
+        toe_in = torch.stack((-foot_yaw[:, 0], foot_yaw[:, 1]), dim=-1).clamp_min(0.)
+        err_sq = foot_yaw.clamp(-max_err_rad, max_err_rad).square()
+        toe_in_sq = toe_in.clamp_max(max_err_rad).square()
+        cost = (err_sq + toe_in_mult * toe_in_sq).sum(dim=-1)
+        if getattr(task, "heading_mode", "fixed") == "follow_pull":
+            target_wz = task._reward_value("target_yaw_rate", task.target_yaw_rate).abs()
+            gate = torch.where(target_wz > 0.15, 0.35, 1.0)
+            cost = cost * gate
+        return -cost
+    if name == "idle_arm_posture":
+        # Side-gated default posture for unloaded/recovered arms (adapted from AMP-mjlab-pt2
+        # & yidong_rl_mjlab). Loaded or still-recovering sides receive strictly zero pull.
+        task = get_task(env)
+        cache = getattr(task, "_idle_arm_cache", None)
+        if cache is None:
+            left_j, _ = robot.find_joints(r"^left_(shoulder|elbow|wrist).*")
+            right_j, _ = robot.find_joints(r"^right_(shoulder|elbow|wrist).*")
+            force_names = [robot.body_names[int(i)] for i in task.force_apply_idx_asset]
+            left_f = [k for k, bn in enumerate(force_names) if "left" in bn]
+            right_f = [k for k, bn in enumerate(force_names) if "right" in bn]
+            cache = (
+                torch.tensor(left_j, device=env.device, dtype=torch.long),
+                torch.tensor(right_j, device=env.device, dtype=torch.long),
+                left_f, right_f,
+            )
+            task._idle_arm_cache = cache
+        left_j, right_j, left_f, right_f = cache
+        q_err = d.joint_pos - d.default_joint_pos
+        left_err = q_err[:, left_j].square().mean(dim=-1)
+        right_err = q_err[:, right_j].square().mean(dim=-1)
+        offset = (task.force_keypoint_b - task.nominal_hand_b).norm(dim=-1)
+        enabled = task._reward_value("enabled", task.force_enable) if hasattr(task, "_reward_value") else task.force_enable
+        active = enabled.squeeze(-1) | (offset > 0.005)
+        left_loaded = active[:, left_f].any(dim=-1) if left_f else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        right_loaded = active[:, right_f].any(dim=-1) if right_f else torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+        inv_var = 1.0 / (std * std)
+        left_score = pos_scale * torch.exp(-left_err * inv_var) - quad_scale * left_err.clamp_max(1.0)
+        right_score = pos_scale * torch.exp(-right_err * inv_var) - quad_scale * right_err.clamp_max(1.0)
+        return 0.5 * ((~left_loaded).to(q_err.dtype) * left_score + (~right_loaded).to(q_err.dtype) * right_score)
+    if name == "arm_nullspace":
+        # Regularize G1 arm nullspace DOFs unconstrained by 3D wrist position tracking:
+        # coaxial shoulder_yaw + all 6 wrist RPY joints + shoulder pitch/roll comfort cone.
+        task = get_task(env)
+        cache = getattr(task, "_arm_nullspace_cache", None)
+        if cache is None:
+            yaw_j, _ = robot.find_joints(r".*_shoulder_yaw_joint$")
+            wrist_j, _ = robot.find_joints(r".*_wrist_(roll|pitch|yaw)_joint$")
+            pr_j, _ = robot.find_joints(r".*_shoulder_(pitch|roll)_joint$")
+            cache = (
+                torch.tensor(yaw_j, device=env.device, dtype=torch.long),
+                torch.tensor(wrist_j, device=env.device, dtype=torch.long),
+                torch.tensor(pr_j, device=env.device, dtype=torch.long),
+            )
+            task._arm_nullspace_cache = cache
+        yaw_j, wrist_j, pr_j = cache
+        q_err = d.joint_pos - d.default_joint_pos
+        yaw_cost = yaw_weight * q_err[:, yaw_j].square().clamp_max(4.0).mean(dim=-1)
+        wrist_cost = wrist_weight * q_err[:, wrist_j].square().clamp_max(4.0).mean(dim=-1)
+        pr_excess = (q_err[:, pr_j].abs() - comfort_limit_rad).clamp_min(0.)
+        comfort_cost = comfort_weight * pr_excess.square().clamp_max(2.0).mean(dim=-1)
+        return -(yaw_cost + wrist_cost + comfort_cost)
+    if name == "arm_joint_vel_l2":
+        # Dedicated arm & wrist velocity damping to suppress high-frequency jitter
+        # without impeding slow compliant yielding.
+        task = get_task(env)
+        cache = getattr(task, "_arm_vel_cache", None)
+        if cache is None:
+            arm_j, arm_names = robot.find_joints(r".*(shoulder|elbow|wrist).*")
+            weights = [wrist_mult if "wrist" in jn else 1.0 for jn in arm_names]
+            cache = (
+                torch.tensor(arm_j, device=env.device, dtype=torch.long),
+                torch.tensor(weights, device=env.device, dtype=d.joint_vel.dtype),
+            )
+            task._arm_vel_cache = cache
+        arm_j, weights = cache
+        previous = env.action_manager.get_term("joint_pos").last_substep_velocity
+        v_arm = 0.5 * (previous[:, arm_j] + d.joint_vel[:, arm_j])
+        return -(v_arm.square() * weights).sum(dim=-1).clamp_max(25.0)
     raise KeyError(name)
 
 

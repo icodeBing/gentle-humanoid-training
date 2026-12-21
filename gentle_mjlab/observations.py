@@ -7,7 +7,7 @@ from .compat import quat_apply_inverse
 
 # Schema 1 exposed root linear velocity in the student's policy group.
 SETTLE_SCHEMA = 2
-SETTLE_TASK_REVISION = 12  # soft-landing feet_peak_force + ankle_torque penalty
+SETTLE_TASK_REVISION = 13  # arm anti-jitter (idle/nullspace/vel), feet_yaw_alignment, and mirror symmetry
 
 
 class Proprioception:

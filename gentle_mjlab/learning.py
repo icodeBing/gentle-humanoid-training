@@ -11,6 +11,7 @@ from rsl_rl.modules import EmpiricalNormalization, MLP
 from mjlab.rl import MjlabOnPolicyRunner, RslRlOnPolicyRunnerCfg
 
 from .observations import SETTLE_SCHEMA, SETTLE_TASK_REVISION
+from .symmetry import G1SettleMirrorHelper
 
 
 class SettleActor(MLPModel):
@@ -110,8 +111,10 @@ class ExportedStudent(nn.Module):
 
 
 class SettlePPO(PPO):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, mirror_loss_coef=0.5, **kwargs):
         super().__init__(*args, **kwargs)
+        self.mirror_loss_coef = float(mirror_loss_coef)
+        self.mirror_helper = None
         actor = self._raw_actor
         self.adaptation_params = list(actor.estimator.parameters())
         if actor.aux_head is not None:
@@ -145,6 +148,21 @@ class SettlePPO(PPO):
         if actor.phase == "adapt":
             self.storage.clear()
             return {**metrics, **self._tracking_diagnostics()}
+        if self.mirror_helper is not None and self.mirror_loss_coef > 0.0:
+            sym_sum, sym_count = 0.0, 0
+            for batch in self.storage.mini_batch_generator(self.num_mini_batches, 1):
+                obs_b = batch.observations
+                obs_m = self.mirror_helper.mirror_obs(obs_b)
+                mu = actor(obs_b, stochastic_output=False)
+                mu_m = actor(obs_m, stochastic_output=False)
+                sym_loss = 0.5 * nn.functional.mse_loss(mu_m, self.mirror_helper.mirror_actions(mu))
+                self.optimizer.zero_grad()
+                (self.mirror_loss_coef * sym_loss).backward()
+                nn.utils.clip_grad_norm_(actor.parameters(), self.max_grad_norm)
+                self.optimizer.step()
+                sym_sum += float(sym_loss.detach())
+                sym_count += 1
+            metrics["symmetry"] = sym_sum / max(sym_count, 1)
         result = super().update()
         result.update(metrics)
         result.update(self._tracking_diagnostics())
@@ -220,6 +238,7 @@ def runner_config(phase="train", iterations=30_000, steps=32, minibatches=8, stu
     cfg.algorithm.entropy_coef = .002 if phase == "finetune" else .005
     result = asdict(cfg)
     result["actor"].update(phase=phase, student_variant=student_variant, aux_weight=aux_weight)
+    result["algorithm"]["mirror_loss_coef"] = 0.5
     return result
 
 
@@ -227,6 +246,7 @@ class SettleRunner(MjlabOnPolicyRunner):
     def __init__(self, env, train_cfg, log_dir=None, device="cpu"):
         super().__init__(env, train_cfg, log_dir, device)
         self.alg.settle_diagnostics = self._settle_diagnostics
+        self.alg.mirror_helper = G1SettleMirrorHelper.from_env(self.env.unwrapped, device=self.device)
 
     def _settle_diagnostics(self):
         env = self.env.unwrapped
