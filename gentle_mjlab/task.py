@@ -14,13 +14,23 @@ from .compat import ContactBridge, EntityBridge, quat_apply
 from .standing import StandingImpedanceCommand
 
 SOURCE_CONFIG = Path(__file__).resolve().parents[1] / "cfg/task/G1/G1_settle.yaml"
+CARRY_CONFIG = Path(__file__).resolve().parents[1] / "cfg/task/G1/G1_carry.yaml"
+TASK_CONFIGS = {"settle": SOURCE_CONFIG, "carry": CARRY_CONFIG}
+
+
+def task_config_path(task_name: str = "settle") -> Path:
+    if task_name not in TASK_CONFIGS:
+        raise ValueError(f"Unknown task_name {task_name!r}; expected one of {sorted(TASK_CONFIGS)}")
+    return TASK_CONFIGS[task_name]
 
 
 @dataclass(kw_only=True)
 class SettleCommandCfg(CommandTermCfg):
+    task_name: str = "settle"
     student_train: bool = False
     torso_replay: bool = False
     curriculum_steps: int = 500_000
+    legacy_heading: bool = False
 
     def build(self, env):
         return SettleCommand(self, env)
@@ -38,8 +48,10 @@ class SettleCommand(CommandTerm):
             scene={"robot": EntityBridge(entity), "contact_forces": contact,
                    "feet_ground_contact": contact},
         )
-        params = yaml.safe_load(SOURCE_CONFIG.read_text())["command"]
+        params = yaml.safe_load(task_config_path(cfg.task_name).read_text())["command"]
         params.pop("_target_")
+        if cfg.legacy_heading:
+            params.update(heading_mode="fixed", pure_axis_probability=0.0)
         params["student_train"] = cfg.student_train
         params["body_patterns"] = [".*shoulder_yaw_link", ".*wrist_roll_link", ".*wrist_yaw_link"]
         if cfg.torso_replay:
@@ -69,11 +81,24 @@ class SettleCommand(CommandTerm):
         c._reward_reference_valid[env_ids] = False
         for value in (c.root_vel_ref_w, c.follow_input_force_w, c.follow_excess_force_w,
                       c.force_applied_w, c.force_applied_b, c._cum_error, c.eval_force_step,
-                      c.rc_yaw_rate, c.rc_yaw_rate_active, c.target_yaw_rate, c.pull_angle_error):
+                      c.rc_yaw_rate, c.rc_yaw_rate_active, c.target_yaw_rate, c.pull_angle_error,
+                      c.carry_vertical_force_w, c.carry_opposing_force_b):
             value[env_ids] = 0
         c.rc_active[env_ids] = False
         c.backward_mode[env_ids] = False
         c.turn_align_mode[env_ids] = False
+        if getattr(c, "carry_pose_enabled", False) and len(env_ids):
+            c.sample_target_pose(env_ids)
+            entity = self._env.scene["robot"]
+            pos = c.target_joint_pos[env_ids].clone()
+            vel = torch.zeros_like(pos)
+            entity.write_joint_state_to_sim(pos, vel, env_ids=env_ids)
+            if hasattr(self._env, "sim") and hasattr(self._env.sim, "forward"):
+                self._env.sim.forward()
+            if hasattr(self._env, "action_manager"):
+                action = self._env.action_manager.get_term("joint_pos")
+                if hasattr(action, "last_substep_position"):
+                    action.last_substep_position[env_ids] = pos
         return {}
 
     def _initialize(self, ids):
@@ -81,6 +106,7 @@ class SettleCommand(CommandTerm):
         c = self.task
         c.root_pos_ref_w[ids] = c.asset.data.root_pos_w[ids]
         c.root_height_ref[ids] = c.asset.data.root_pos_w[ids, 2:3]
+        c.base_root_height_ref[ids] = c.root_height_ref[ids]
         forward = torch.zeros(len(ids), 3, device=self.device)
         forward[:, 0] = 1.0
         c.heading_ref_w[ids] = quat_apply(c.asset.data.root_quat_w[ids], forward)
@@ -118,8 +144,8 @@ class SettleCommand(CommandTerm):
         reset_ids = (dt == 0).nonzero().flatten() if isinstance(dt, torch.Tensor) else None
         saved = {}
         if reset_ids is not None and len(reset_ids):
-            immutable = {"metric_sums", "threshold_metric_sums", "focused_metric_sums", "force_apply_idx_asset",
-                         "lower_joint_ids", "eval_force_body_mask"}
+            immutable = {"metric_sums", "threshold_metric_sums", "focused_metric_sums", "carry_metric_sums",
+                         "force_apply_idx_asset", "lower_joint_ids", "eval_force_body_mask", "_carry_arm_joint_ids"}
             saved = {k: v[reset_ids].clone() for k, v in vars(c).items()
                      if k not in immutable and isinstance(v, torch.Tensor)
                      and v.ndim > 0 and v.shape[0] == self.num_envs}
@@ -178,7 +204,8 @@ class SettleAction(JointPositionAction):
         delayed = self.buffer.take_along_dim(delayed_idx, dim=1).squeeze(1)
         self.applied.lerp_(delayed, self.alpha)
         target = self._offset + self.applied * self._scale
-        target = torch.where(self.boot_delay > 0, self.base_offset, target)
+        boot_target = c.target_joint_pos_obs()[:, self._target_ids] if getattr(c, "carry_pose_enabled", False) else self.base_offset
+        target = torch.where(self.boot_delay > 0, boot_target, target)
         self.boot_delay.sub_(1).clamp_min_(0)
         self._entity.set_joint_position_target(
             target - self._entity.data.encoder_bias[:, self._target_ids],

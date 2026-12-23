@@ -264,6 +264,7 @@ class SettleRunner(MjlabOnPolicyRunner):
         model.update(iter=self.current_learning_iteration + 1,
                      infos={**(infos or {}), "env_state": {"common_step_counter": self.env.unwrapped.common_step_counter}},
                      settle_schema=SETTLE_SCHEMA, settle_task_revision=SETTLE_TASK_REVISION,
+                     settle_task=self.env.unwrapped.command_manager.get_term("settle").cfg.task_name,
                      joint_names=list(self.env.unwrapped.scene["robot"].joint_names),
                      curriculum_steps=self.env.unwrapped.command_manager.get_term("settle").cfg.curriculum_steps)
         torch.save(model, path)

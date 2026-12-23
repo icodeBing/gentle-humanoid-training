@@ -23,7 +23,7 @@ from .compat import quat_apply, quat_apply_inverse
 from .observations import auxiliary_targets, critic_error, get_task, oracle_velocity, proprioception
 from .gait_reward import GaitReward, LowerBodyVariablePosture
 from .robot import robot_cfg
-from .task import SOURCE_CONFIG, SettleActionCfg, SettleCommandCfg
+from .task import SOURCE_CONFIG, SettleActionCfg, SettleCommandCfg, task_config_path
 
 
 def standing_reward(env, name):
@@ -37,7 +37,7 @@ def standing_reward(env, name):
 def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio=0.35, threshold_bw=1.4,
                    toe_in_mult=2.0, max_err_rad=0.5, std=0.25, pos_scale=1.2, quad_scale=2.0,
                    yaw_weight=0.8, wrist_weight=1.2, comfort_limit_rad=0.55, comfort_weight=1.5,
-                   wrist_mult=2.0):
+                   wrist_mult=2.0, wrist_limit_nm=5.0, shoulder_limit_nm=25.0):
     robot = env.scene["robot"]
     d, sensor = robot.data, env.scene["feet_ground_contact"]
     if name == "survival":
@@ -105,6 +105,23 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
         ratio = d.qfrc_actuator[:, ankle_ids].abs() / torque_limit_nm
         excess = (ratio - soft_ratio).clamp_min(0.)
         return -(ratio.square() + 4.0 * excess.square()).sum(dim=-1).clamp_max(10.)
+    if name == "arm_torque":
+        # Lightweight G1 arm anti-saturation penalty (wrist 5 N·m, shoulder/elbow 25 N·m):
+        # mild quadratic effort + strong penalty above soft_ratio of actuator torque limit.
+        task = get_task(env)
+        cache = getattr(task, "_arm_torque_cache", None)
+        if cache is None:
+            arm_j, arm_names = robot.find_joints(r".*(shoulder|elbow|wrist).*")
+            limits = [wrist_limit_nm if "wrist" in jn else shoulder_limit_nm for jn in arm_names]
+            cache = (
+                torch.tensor(arm_j, device=env.device, dtype=torch.long),
+                torch.tensor(limits, device=env.device, dtype=d.qfrc_actuator.dtype),
+            )
+            task._arm_torque_cache = cache
+        arm_j, limits = cache
+        ratio = d.qfrc_actuator[:, arm_j].abs() / limits
+        excess = (ratio - soft_ratio).clamp_min(0.)
+        return -(0.15 * ratio.square() + 4.0 * excess.square()).mean(dim=-1).clamp_max(10.)
     if name == "feet_peak_force":
         # Penalize substep peak vertical ground reaction force above threshold_bw * BW
         # on every frame (not only first_contact) so landing slaps are cushioned.
@@ -151,7 +168,8 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
             )
             task._idle_arm_cache = cache
         left_j, right_j, left_f, right_f = cache
-        q_err = d.joint_pos - d.default_joint_pos
+        q_ref = task.target_joint_pos_obs() if hasattr(task, "target_joint_pos_obs") else d.default_joint_pos
+        q_err = d.joint_pos - q_ref
         left_err = q_err[:, left_j].square().mean(dim=-1)
         right_err = q_err[:, right_j].square().mean(dim=-1)
         offset = (task.force_keypoint_b - task.nominal_hand_b).norm(dim=-1)
@@ -179,7 +197,8 @@ def regularization(env, name, min_width_m=0.18, torque_limit_nm=50.0, soft_ratio
             )
             task._arm_nullspace_cache = cache
         yaw_j, wrist_j, pr_j = cache
-        q_err = d.joint_pos - d.default_joint_pos
+        q_ref = task.target_joint_pos_obs() if hasattr(task, "target_joint_pos_obs") else d.default_joint_pos
+        q_err = d.joint_pos - q_ref
         yaw_cost = yaw_weight * q_err[:, yaw_j].square().clamp_max(4.0).mean(dim=-1)
         wrist_cost = wrist_weight * q_err[:, wrist_j].square().clamp_max(4.0).mean(dim=-1)
         pr_excess = (q_err[:, pr_j].abs() - comfort_limit_rad).clamp_min(0.)
@@ -227,8 +246,9 @@ def settle_metric(env, name):
 
 
 def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=500_000,
-                 randomize=True, *, gait_enabled=True, student_variant="implicit", torso_replay=False):
-    source = yaml.safe_load(SOURCE_CONFIG.read_text())
+                 randomize=True, *, gait_enabled=True, student_variant="implicit", torso_replay=False,
+                 task_name="settle"):
+    source = yaml.safe_load(task_config_path(task_name).read_text())
     feet = tuple(f"{s}_foot{i}_collision" for s in ("left", "right") for i in range(1, 8))
     events = {"reset_scene": EventTermCfg(func=mdp.reset_scene_to_default, mode="reset")}
     if randomize:
@@ -286,7 +306,7 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
         sim=SimulationCfg(njmax=300, nconmax=150, contact_sensor_maxmatch=64,
                           mujoco=MujocoCfg(timestep=.005, iterations=10, ls_iterations=20)),
         commands={"settle": SettleCommandCfg(resampling_time_range=(1.e9, 1.e9),
-            student_train=student_train, curriculum_steps=curriculum_steps)},
+            task_name=task_name, student_train=student_train, curriculum_steps=curriculum_steps)},
         actions={"joint_pos": SettleActionCfg(entity_name="robot", actuator_names=(".*",),
                                              joint_offset_range=(-.01, .01) if randomize else (0., 0.),
                                              scale=deepcopy(source["action"]["action_scaling"]))},

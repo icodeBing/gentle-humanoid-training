@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--task", choices=("settle", "carry"),
+                        help="Task preset: 'settle' (original baseline) or 'carry' (Plan B adjustable pose + dual-spring carry). Defaults to checkpoint task or 'settle'.")
     parser.add_argument("--phase", choices=("train", "adapt", "finetune"), default="train")
     parser.add_argument("--student-variant", choices=("implicit", "aux", "oracle"),
                         help="Default implicit for adaptation, otherwise inherit checkpoint")
@@ -59,12 +61,20 @@ def main():
     from mjlab.rl import RslRlVecEnvWrapper
     from gentle_mjlab.env_cfg import make_env_cfg
     from gentle_mjlab.learning import SettleRunner, runner_config
-    from gentle_mjlab.task import SOURCE_CONFIG
+    from gentle_mjlab.task import task_config_path
     from gentle_mjlab.observations import SETTLE_SCHEMA
 
     torch.set_num_threads(4)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False) if args.checkpoint else None
     saved = checkpoint or {}
+    saved_task_name = saved.get("settle_task", "settle")
+    args.task = args.task or saved_task_name
+    if args.checkpoint and not args.warm_start and saved_task_name != args.task:
+        raise ValueError(
+            f"Checkpoint belongs to task {saved_task_name!r}, not {args.task!r}; "
+            "pass --warm-start to transfer weights across tasks"
+        )
+    task_cfg_file = task_config_path(args.task)
     args.student_variant = args.student_variant or saved.get("student_variant", "implicit")
     if args.phase == "train" and args.student_variant != "implicit":
         raise ValueError("Student variants start at --phase adapt")
@@ -74,11 +84,11 @@ def main():
         args.aux_weight = saved.get("aux_weight", 0.1)
     cfg = make_env_cfg(args.num_envs, args.seed, args.phase != "train",
                        args.iterations * args.steps_per_env, not args.no_randomization,
-                       student_variant=args.student_variant)
-    log_dir = args.log_dir or Path("outputs/mjlab") / f"{datetime.now():%Y-%m-%d_%H-%M-%S}-{args.phase}"
+                       student_variant=args.student_variant, task_name=args.task)
+    log_dir = args.log_dir or Path("outputs/mjlab") / f"{datetime.now():%Y-%m-%d_%H-%M-%S}-{args.task}-{args.phase}"
     log_dir.mkdir(parents=True, exist_ok=True)
     (log_dir / "args.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, indent=2))
-    (log_dir / "task.yaml").write_text(SOURCE_CONFIG.read_text())
+    (log_dir / "task.yaml").write_text(task_cfg_file.read_text())
     (log_dir / "versions.json").write_text(json.dumps({name: version(name) for name in
         ("mjlab", "mujoco", "mujoco-warp", "warp-lang", "rsl-rl-lib", "torch")}, indent=2))
     env = RslRlVecEnvWrapper(ManagerBasedRlEnv(cfg, device=args.device))
@@ -100,7 +110,7 @@ def main():
                 raise ValueError(f"Expected a {expected!r} checkpoint, received {previous!r}")
             if args.resume:
                 saved_task = args.checkpoint.parent / "task.yaml"
-                if not saved_task.is_file() or yaml.safe_load(saved_task.read_text()) != yaml.safe_load(SOURCE_CONFIG.read_text()):
+                if not saved_task.is_file() or yaml.safe_load(saved_task.read_text()) != yaml.safe_load(task_cfg_file.read_text()):
                     raise ValueError("Full resume requires the unchanged task.yaml beside the checkpoint; use --warm-start after task changes")
                 runner.load(str(args.checkpoint), map_location=args.device)
                 term = env.unwrapped.command_manager.get_term("settle")

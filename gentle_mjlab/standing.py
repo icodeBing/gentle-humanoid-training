@@ -73,6 +73,26 @@ class StandingImpedanceCommand(Command):
         backward_enter_deg: float = 125.0,
         backward_exit_deg: float = 105.0,
         turn_stepping_radius: float = 0.20,
+        carry_pose_enabled: bool = False,
+        carry_default_pose_prob: float = 0.25,
+        carry_shoulder_pitch_range: tuple[float, float] = (-0.28, 0.12),
+        carry_shoulder_roll_range: tuple[float, float] = (0.14, 0.26),
+        carry_shoulder_yaw_range: tuple[float, float] = (-0.25, 0.20),
+        carry_elbow_range: tuple[float, float] = (-0.12, 0.28),
+        carry_wrist_roll_range: tuple[float, float] = (-0.60, 0.60),
+        carry_wrist_pitch_range: tuple[float, float] = (-0.15, 0.15),
+        anisotropic_admittance: bool = False,
+        arm_z_stiffness: float = 600.0,
+        arm_z_force_limit: float = 45.0,
+        dual_spring_height: bool = False,
+        leg_stiffness: float = 1200.0,
+        pelvis_max_drop: float = 0.08,
+        pelvis_height_alpha: float = 0.15,
+        carry_load_enabled: bool = False,
+        carry_vertical_load_prob: float = 0.65,
+        carry_vertical_load_range: tuple[float, float] = (4.0, 40.0),
+        carry_opposing_load_prob: float = 0.35,
+        carry_opposing_force_range: tuple[float, float] = (3.0, 15.0),
         **kwargs,
     ):
         super().__init__(env)
@@ -153,6 +173,36 @@ class StandingImpedanceCommand(Command):
         self.body_vel_limit = float(body_vel_limit)
         self.body_acc_limit = float(body_acc_limit)
 
+        # Optional collaborative carrying extensions (all default False to keep base settle untouched).
+        self.carry_pose_enabled = bool(carry_pose_enabled)
+        self.carry_default_pose_prob = float(carry_default_pose_prob)
+        self.carry_shoulder_pitch_range = tuple(float(x) for x in carry_shoulder_pitch_range)
+        self.carry_shoulder_roll_range = tuple(float(x) for x in carry_shoulder_roll_range)
+        self.carry_shoulder_yaw_range = tuple(float(x) for x in carry_shoulder_yaw_range)
+        self.carry_elbow_range = tuple(float(x) for x in carry_elbow_range)
+        self.carry_wrist_roll_range = tuple(float(x) for x in carry_wrist_roll_range)
+        self.carry_wrist_pitch_range = tuple(float(x) for x in carry_wrist_pitch_range)
+        self.anisotropic_admittance = bool(anisotropic_admittance)
+        self.arm_z_stiffness = float(arm_z_stiffness)
+        self.arm_z_force_limit = float(arm_z_force_limit)
+        self.dual_spring_height = bool(dual_spring_height)
+        self.leg_stiffness = float(leg_stiffness)
+        self.pelvis_max_drop = float(pelvis_max_drop)
+        self.pelvis_height_alpha = float(pelvis_height_alpha)
+        self.carry_load_enabled = bool(carry_load_enabled)
+        self.carry_vertical_load_prob = float(carry_vertical_load_prob)
+        self.carry_vertical_load_range = tuple(float(x) for x in carry_vertical_load_range)
+        self.carry_opposing_load_prob = float(carry_opposing_load_prob)
+        self.carry_opposing_force_range = tuple(float(x) for x in carry_opposing_force_range)
+        if not 0.0 <= self.carry_default_pose_prob <= 1.0:
+            raise ValueError("carry_default_pose_prob must be in [0, 1]")
+        if self.arm_z_stiffness <= 0.0 or self.arm_z_force_limit <= 0.0:
+            raise ValueError("arm_z_stiffness and arm_z_force_limit must be positive")
+        if self.leg_stiffness <= 0.0 or self.pelvis_max_drop < 0.0 or not 0.0 < self.pelvis_height_alpha <= 1.0:
+            raise ValueError("Invalid dual-spring height parameters")
+        if not (0.0 <= self.carry_vertical_load_prob <= 1.0 and 0.0 <= self.carry_opposing_load_prob <= 1.0):
+            raise ValueError("Carry load probabilities must be in [0, 1]")
+
         body_ids = [
             i for i, name in enumerate(self.asset.body_names)
             if any(re.match(pattern, name) for pattern in body_patterns)
@@ -162,8 +212,12 @@ class StandingImpedanceCommand(Command):
         self.force_apply_idx_asset = torch.tensor(body_ids, device=self.device, dtype=torch.long)
         self.num_force_bodies = len(body_ids)
         self.hand_force_indices = [j for j, i in enumerate(body_ids) if any(token in self.asset.body_names[i] for token in ("hand_mimic", "wrist_yaw_link"))]
+        self.left_hand_force_idx = next((j for j in self.hand_force_indices if "left" in self.asset.body_names[body_ids[j]]), None)
+        self.right_hand_force_idx = next((j for j in self.hand_force_indices if "right" in self.asset.body_names[body_ids[j]]), None)
         if force_body_sampling == "balanced_hands" and len(self.hand_force_indices) != 2:
             raise ValueError("balanced_hands sampling requires left and right hand bodies")
+        if self.carry_load_enabled and (self.left_hand_force_idx is None or self.right_hand_force_idx is None):
+            raise ValueError("carry_load_enabled requires identifiable left and right hand bodies")
         self.torso_idx_asset = next(
             (i for i, name in enumerate(self.asset.body_names) if re.match(".*torso.*|.*pelvis.*", name)),
             0,
@@ -223,6 +277,7 @@ class StandingImpedanceCommand(Command):
         self.follow_excess_force_w = torch.zeros_like(self.follow_input_force_w)
         self.root_pos_ref_w = torch.zeros(self.num_envs, 3, device=self.device)
         self.root_height_ref = torch.zeros(self.num_envs, 1, device=self.device)
+        self.base_root_height_ref = torch.zeros(self.num_envs, 1, device=self.device)
         self.heading_ref_w = torch.zeros(self.num_envs, 3, device=self.device)
         self.heading_ref_w[:, 0] = 1.0
         self.hold_heading_w = self.heading_ref_w.clone()
@@ -236,6 +291,21 @@ class StandingImpedanceCommand(Command):
         self.eval_rc_yaw_rate: float | None = None
         self.metric_sums = torch.zeros(16, device=self.device)
         self.threshold_metric_sums = torch.zeros(6, device=self.device)
+        self.carry_metric_sums = torch.zeros(4, device=self.device)
+        self.carry_vertical_force_w = torch.zeros(shape, device=self.device)
+        self.carry_opposing_force_b = torch.zeros(shape, device=self.device)
+        self.carry_pose_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
+        self.eval_carry_pose: str | None = None
+        self.target_joint_pos = self.init_joint_pos.expand(self.num_envs, -1).clone()
+        jmap = {name: i for i, name in enumerate(self.asset.joint_names)}
+        self._carry_arm_joints = {
+            key: (jmap.get(f"left_{key}_joint"), jmap.get(f"right_{key}_joint"))
+            for key in ("shoulder_pitch", "shoulder_roll", "shoulder_yaw", "elbow", "wrist_roll", "wrist_pitch", "wrist_yaw")
+        }
+        self._carry_arm_joint_ids = torch.tensor(
+            [idx for pair in self._carry_arm_joints.values() for idx in pair if idx is not None],
+            device=self.device, dtype=torch.long,
+        )
         self.contact_sensor = None
         self.foot_asset_ids = []
         self.foot_sensor_ids = []
@@ -276,6 +346,75 @@ class StandingImpedanceCommand(Command):
             vel_clip=drive_vel_limit,
             acc_clip=drive_acc_limit,
         )
+
+    @property
+    def dual_spring_alpha_z(self) -> float:
+        """Series dual-spring pelvis participation weight alpha_z = k_z / (k_z + k_leg)."""
+        return self.arm_z_stiffness / (self.arm_z_stiffness + self.leg_stiffness)
+
+    CARRY_POSE_PRESETS = {
+        "default": None,
+        "nominal": {"shoulder_pitch": -0.10, "shoulder_roll": 0.16, "shoulder_yaw": 0.00, "elbow": 0.05, "wrist_roll": 0.00, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "low":     {"shoulder_pitch":  0.10, "shoulder_roll": 0.18, "shoulder_yaw": 0.00, "elbow": 0.25, "wrist_roll": 0.00, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "high":    {"shoulder_pitch": -0.28, "shoulder_roll": 0.16, "shoulder_yaw": 0.00, "elbow": -0.12, "wrist_roll": 0.00, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "narrow":  {"shoulder_pitch": -0.10, "shoulder_roll": 0.14, "shoulder_yaw": -0.25, "elbow": 0.05, "wrist_roll": 0.45, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "wide":    {"shoulder_pitch": -0.10, "shoulder_roll": 0.24, "shoulder_yaw": 0.20, "elbow": 0.05, "wrist_roll": -0.35, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "clamp":   {"shoulder_pitch": -0.10, "shoulder_roll": 0.16, "shoulder_yaw": -0.20, "elbow": 0.05, "wrist_roll": 0.55, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "cradle":  {"shoulder_pitch": -0.10, "shoulder_roll": 0.16, "shoulder_yaw": 0.00, "elbow": 0.05, "wrist_roll": -0.55, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+    }
+
+    def set_eval_carry_pose(self, preset: str | None):
+        if preset is not None and preset not in self.CARRY_POSE_PRESETS:
+            raise ValueError(f"Unknown carry pose preset {preset!r}; choose from {sorted(self.CARRY_POSE_PRESETS)}")
+        self.eval_carry_pose = preset
+
+    def sample_target_pose(self, env_ids: torch.Tensor):
+        """Sample symmetric nominal upper-body pose for Plan B adjustable carry training."""
+        base = self.init_joint_pos.expand(self.num_envs, -1)
+        self.target_joint_pos[env_ids] = base[env_ids]
+        self.carry_pose_active[env_ids] = False
+        if not getattr(self, "carry_pose_enabled", False):
+            return
+        n = env_ids.numel()
+        if n == 0:
+            return
+        preset = getattr(self, "eval_carry_pose", None)
+        if preset is not None:
+            spec = self.CARRY_POSE_PRESETS[preset]
+            if spec is None:
+                return
+            self.carry_pose_active[env_ids] = True
+            for key, val in spec.items():
+                l_idx, r_idx = self._carry_arm_joints[key]
+                sign = -1.0 if ("roll" in key or "yaw" in key) else 1.0
+                if l_idx is not None:
+                    self.target_joint_pos[env_ids, l_idx] = val
+                if r_idx is not None:
+                    self.target_joint_pos[env_ids, r_idx] = sign * val
+            return
+        use_carry = torch.rand(n, device=self.device) >= self.carry_default_pose_prob
+        self.carry_pose_active[env_ids] = use_carry
+        if not use_carry.any():
+            return
+        cids = env_ids[use_carry]
+        m = cids.numel()
+        ranges = {
+            "shoulder_pitch": self.carry_shoulder_pitch_range,
+            "shoulder_roll": self.carry_shoulder_roll_range,
+            "shoulder_yaw": self.carry_shoulder_yaw_range,
+            "elbow": self.carry_elbow_range,
+            "wrist_roll": self.carry_wrist_roll_range,
+            "wrist_pitch": self.carry_wrist_pitch_range,
+            "wrist_yaw": (0.0, 0.0),
+        }
+        for key, (lo, hi) in ranges.items():
+            l_idx, r_idx = self._carry_arm_joints[key]
+            sign = -1.0 if ("roll" in key or "yaw" in key) else 1.0
+            vals = torch.empty(m, device=self.device).uniform_(lo, hi)
+            if l_idx is not None:
+                self.target_joint_pos[cids, l_idx] = vals
+            if r_idx is not None:
+                self.target_joint_pos[cids, r_idx] = sign * vals
 
     def _current_hand_b(self) -> torch.Tensor:
         root_pos = self.asset.data.root_pos_w.unsqueeze(1)
@@ -373,6 +512,38 @@ class StandingImpedanceCommand(Command):
                     l_dir = self.constant_force_w[lids].sum(dim=1)
                     l_dir = l_dir / l_dir.norm(dim=-1, keepdim=True).clamp_min(1e-6)
                     self.constant_force_w[lids] = l_dir.unsqueeze(1) * (l_newtons / l_mask.sum(dim=1).clamp_min(1.0)).unsqueeze(1) * l_mask
+
+        if getattr(self, "carry_load_enabled", False):
+            self.carry_vertical_force_w[env_ids] = 0.0
+            self.carry_opposing_force_b[env_ids] = 0.0
+            if random_sched:
+                # Only apply box vertical/opposing loads to environments in carry pose
+                # (keeping the 25% default-pose fraction identical to baseline settle).
+                eligible = self.carry_pose_active[env_ids] if getattr(self, "carry_pose_enabled", False) else torch.ones(n, dtype=torch.bool, device=self.device)
+                li, ri = self.left_hand_force_idx, self.right_hand_force_idx
+                # Additive vertical downward payload (shared across both hands with slight 40-60% split).
+                use_vert = eligible & (torch.rand(n, device=self.device) < self.carry_vertical_load_prob)
+                if use_vert.any():
+                    vids = env_ids[use_vert]
+                    m = vids.numel()
+                    v_lo, v_hi = self.carry_vertical_load_range
+                    total_fz = (v_lo + (v_hi - v_lo) * torch.rand(m, device=self.device)) * self.load_curriculum_scale
+                    split = torch.empty(m, device=self.device).uniform_(0.40, 0.60)
+                    self.carry_vertical_force_w[vids, li, 2] = -total_fz * split
+                    self.carry_vertical_force_w[vids, ri, 2] = -total_fz * (1.0 - split)
+                    self.force_enable[vids, li, 0] = True
+                    self.force_enable[vids, ri, 0] = True
+                # Additive zero-net bilateral opposing clamp reaction (left +y, right -y in body frame).
+                use_opp = eligible & (torch.rand(n, device=self.device) < self.carry_opposing_load_prob)
+                if use_opp.any():
+                    oids = env_ids[use_opp]
+                    m = oids.numel()
+                    o_lo, o_hi = self.carry_opposing_force_range
+                    f_opp = (o_lo + (o_hi - o_lo) * torch.rand(m, device=self.device)) * self.load_curriculum_scale
+                    self.carry_opposing_force_b[oids, li, 1] = f_opp
+                    self.carry_opposing_force_b[oids, ri, 1] = -f_opp
+                    self.force_enable[oids, li, 0] = True
+                    self.force_enable[oids, ri, 0] = True
 
     def _sample_constant_magnitude(self, safe):
         regime = torch.rand_like(safe)
@@ -503,8 +674,12 @@ class StandingImpedanceCommand(Command):
     def _physical_load_w(self, current_b):
         max_force = self.max_force if self.eval_max_force is None else self.eval_max_force
         spring_b = clamp_norm(self.force_kp * (self.force_origin_b - current_b), max_force)
-        spring_w = quat_apply(self.asset.data.root_quat_w.unsqueeze(1), spring_b)
+        root_quat = self.asset.data.root_quat_w.unsqueeze(1)
+        spring_w = quat_apply(root_quat, spring_b)
         load = torch.where(self._constant_mask()[:, None, None], self._constant_load_w(), spring_w)
+        if getattr(self, "carry_load_enabled", False) and not self._is_stable_replay():
+            scale = self.force_scale.unsqueeze(1)
+            load = load + self.carry_vertical_force_w * scale + quat_apply(root_quat, self.carry_opposing_force_b * scale)
         if self.threshold_following and not self._is_stable_replay():
             # Limit the actual resultant, rather than hiding it with a torso
             # counter-force. Use the identical law in the virtual reference.
@@ -534,6 +709,14 @@ class StandingImpedanceCommand(Command):
         self.root_vel_ref_w[:] = clamp_norm(
             self.root_vel_ref_w + acceleration * self.env.step_dt, self.body_vel_limit)
         self.root_pos_ref_w[:] = self.asset.data.root_pos_w + self.root_vel_ref_w * self.env.step_dt
+        if getattr(self, "dual_spring_height", False):
+            # Series dual-spring static equilibrium:
+            # alpha_z = k_z / (k_z + k_leg), delta_z_pelvis = alpha_z * F_down * (1/k_z + 1/k_leg) = F_down / k_leg.
+            downward = (-physical_force_w.sum(dim=1)[:, 2:3]).clamp_min(0.0)
+            delta_total = downward * (1.0 / self.arm_z_stiffness + 1.0 / self.leg_stiffness)
+            pelvis_drop = (self.dual_spring_alpha_z * delta_total).clamp(0.0, self.pelvis_max_drop)
+            target_h = self.base_root_height_ref - pelvis_drop
+            self.root_height_ref.lerp_(target_h, self.pelvis_height_alpha)
         self._update_heading_arbitration()
 
     def _current_forward_w(self):
@@ -739,10 +922,21 @@ class StandingImpedanceCommand(Command):
         force_limit = self.safe_force_limit.unsqueeze(1)
         drive_kp = force_limit / 0.05
         drive_kd = 2.0 * torch.sqrt(drive_kp * 0.1)
+        aniso = getattr(self, "anisotropic_admittance", False)
+        if aniso:
+            kp_z = self.arm_z_stiffness
+            kd_z = 2.0 * math.sqrt(kp_z * 0.1)
         physical_w = self._physical_load_w(current_b)
         for _ in range(4):
-            drive = drive_kp * (self.nominal_hand_b - self.admit.x[0]) - drive_kd * self.admit.v[0]
-            drive = clamp_norm(drive, force_limit)
+            err = self.nominal_hand_b - self.admit.x[0]
+            vel = self.admit.v[0]
+            if aniso:
+                drive_xy = clamp_norm(drive_kp * err[..., :2] - drive_kd * vel[..., :2], force_limit)
+                drive_z = (kp_z * err[..., 2:3] - kd_z * vel[..., 2:3]).clamp(-self.arm_z_force_limit, self.arm_z_force_limit)
+                drive = torch.cat((drive_xy, drive_z), dim=-1)
+            else:
+                drive = drive_kp * err - drive_kd * vel
+                drive = clamp_norm(drive, force_limit)
             ext = quat_apply_inverse(root_quat, self._physical_load_w(self.admit.x[0]))
             self.admit.step(drive, ext)
             self._bound_hand_reference()
@@ -911,6 +1105,13 @@ class StandingImpedanceCommand(Command):
                 self._reward_value("constant", self._constant_mask()).float().sum(),
                 (norm > self._reward_value("safe", self.safe_force_limit)[:, 0]).float().sum(),
                 norm.sum(), excess.sum(), at_bound.sum(), torch.ones_like(norm).sum()])
+        if getattr(self, "carry_pose_enabled", False) or getattr(self, "dual_spring_height", False) or getattr(self, "carry_load_enabled", False):
+            drop = (self.base_root_height_ref[:, 0] - self._reward_value("root_height", self.root_height_ref)[:, 0]).clamp_min(0.0)
+            vload = (-self.force_applied_w.sum(dim=1)[:, 2]).clamp_min(0.0)
+            opp = self.carry_opposing_force_b.abs().sum(dim=(1, 2)) * 0.5 * self.force_scale[:, 0]
+            self.carry_metric_sums += torch.stack([
+                drop.sum(), vload.sum(), opp.sum(), self.carry_pose_active.float().sum()
+            ])
 
     def tracking_diagnostics(self):
         """Conditional physical metrics since the last training log call."""
@@ -952,6 +1153,16 @@ class StandingImpedanceCommand(Command):
             result.update({f"settle/{name}": value for name, value in zip(extra_names, extra_values)})
             result["settle/load_curriculum_scale"] = self.load_curriculum_scale
             stats.zero_()
+        if getattr(self, "carry_pose_enabled", False) or getattr(self, "dual_spring_height", False) or getattr(self, "carry_load_enabled", False):
+            cs = self.carry_metric_sums
+            cvals = (cs / count).detach().cpu().tolist()
+            result.update({
+                "settle/carry_pelvis_drop_m": cvals[0],
+                "settle/carry_vertical_load_N": cvals[1],
+                "settle/carry_opposing_load_N": cvals[2],
+                "settle/carry_pose_fraction": cvals[3],
+            })
+            cs.zero_()
         return result
 
     def step(self, substep: int):
@@ -965,6 +1176,7 @@ class StandingImpedanceCommand(Command):
                     hand_position_b=self.force_keypoint_b, nominal_b=self.nominal_hand_b,
                     enabled=self.force_enable, constant=self._constant_mask(), safe=self.safe_force_limit,
                     input=self.follow_input_force_w, excess=self.follow_excess_force_w,
+                    root_height=self.root_height_ref,
                     target_yaw_rate=self.target_yaw_rate, pull_angle_error=self.pull_angle_error,
                     rc_active=self.rc_active, turn_align_mode=self.turn_align_mode).items()}
                 self._reward_reference_valid[:] = True
@@ -1062,6 +1274,8 @@ class StandingImpedanceCommand(Command):
 
 
     def target_joint_pos_obs(self):
+        if hasattr(self, "target_joint_pos"):
+            return self.target_joint_pos
         return self.init_joint_pos.expand(self.num_envs, -1)
 
 
@@ -1091,7 +1305,11 @@ class StandingImpedanceCommand(Command):
         return _exp_error(error, 8.0)
 
     def force_exd_penalty(self):
-        excess = (self.force_applied_w.norm(dim=-1) - self._reward_value("safe", self.safe_force_limit)).clamp_min(0.0)
+        if getattr(self, "anisotropic_admittance", False):
+            force_norm = self.force_applied_w[..., :2].norm(dim=-1)
+        else:
+            force_norm = self.force_applied_w.norm(dim=-1)
+        excess = (force_norm - self._reward_value("safe", self.safe_force_limit)).clamp_min(0.0)
         if self.following_rewards:
             valid = self._reward_value("enabled", self.force_enable).any(dim=1)
             if self.threshold_following:
@@ -1100,7 +1318,8 @@ class StandingImpedanceCommand(Command):
         return -excess.mean(dim=-1, keepdim=True) / 10.0
 
     def stand_height(self):
-        error = (self.asset.data.root_pos_w[:, 2:3] - self.root_height_ref).abs()
+        target_h = self._reward_value("root_height", self.root_height_ref)
+        error = (self.asset.data.root_pos_w[:, 2:3] - target_h).abs()
         return _exp_error(error, 0.08)
 
     def stand_upright(self):
@@ -1137,7 +1356,8 @@ class StandingImpedanceCommand(Command):
         return torch.exp(-(speed / sigma).square()), ~self._moving()
 
     def _balance_factor(self):
-        height_error = (self.asset.data.root_pos_w[:, 2:3] - self.root_height_ref).abs()
+        target_h = self._reward_value("root_height", self.root_height_ref)
+        height_error = (self.asset.data.root_pos_w[:, 2:3] - target_h).abs()
         tilt = self.asset.data.projected_gravity_b[:, :2].norm(dim=-1, keepdim=True)
         return torch.exp(-(height_error / 0.10).square() - (tilt / 0.35).square())
 

@@ -24,6 +24,7 @@ def parse_args(argv=None):
     parser.add_argument("--video", action="store_true", help="Record MP4 without requiring a display")
     parser.add_argument("--play", action="store_true", help="Also open a local MuJoCo window (requires DISPLAY)")
     parser.add_argument("--viser", action="store_true", help="Launch interactive Viser 3D web viewer for live inference")
+    parser.add_argument("--open-browser", action="store_true")
     parser.add_argument("--viser-host", default="127.0.0.1", help="Bind address for Viser server")
     parser.add_argument("--viser-port", type=int, default=8081, help="Port for Viser server")
     parser.add_argument("--show-force", action="store_true", help="Show physical force arrows and video HUD")
@@ -43,6 +44,10 @@ def parse_args(argv=None):
     parser.add_argument("--settle-force-ramp", type=float, default=0.)
     parser.add_argument("--settle-spring-stiffness", type=float, default=100.)
     parser.add_argument("--settle-spring-offset", type=float, default=.2)
+    parser.add_argument("--task", choices=("settle", "carry"),
+                        help="Override replay task preset (defaults to checkpoint task or 'settle')")
+    parser.add_argument("--carry-pose", choices=("default", "nominal", "low", "high", "narrow", "wide", "clamp", "cradle"),
+                        help="Fix upper-body nominal pose preset during carry replay")
     args = parser.parse_args(argv)
     if not args.checkpoint.is_file():
         parser.error(f"Checkpoint does not exist: {args.checkpoint}")
@@ -72,8 +77,8 @@ def parse_args(argv=None):
     return args
 
 
-def main():
-    args = parse_args()
+def main(argv=None):
+    args = parse_args(argv)
     # MuJoCo selects the GL backend on import. Headless video uses EGL by
     # mjlab's default; a native window needs GLFW instead.
     if args.play:
@@ -87,22 +92,40 @@ def main():
     from gentle_mjlab.gait_reward import GaitFeet
     from gentle_mjlab.replay import (ReplayLog, VideoWriter, checkpoint_phase, configure_load,
                                     draw_forces, frame_count, hud_lines, policy_input, replay_gait_enabled, save_auxiliary_trace)
-    from gentle_mjlab.task import SOURCE_CONFIG
+    from gentle_mjlab.task import task_config_path
 
     checkpoint = torch.load(args.checkpoint, map_location=args.device, weights_only=False)
     # Validate schema/phase before allocating simulation/renderer resources.
     phase = checkpoint_phase(checkpoint, checkpoint.get("joint_names", []) if isinstance(checkpoint, dict) else [])
     variant = checkpoint.get("student_variant", "implicit")
+    task_name = args.task or checkpoint.get("settle_task", "settle")
     torso = "torso_link" in (args.settle_force_bodies or [])
     if torso and (phase == "train" or args.settle_force_mode != "stable" or len(args.settle_force_bodies) != 1):
         raise ValueError("torso_link requires a student and a single-site stable load")
     saved_task = args.checkpoint.parent / "task.yaml"
     saved = yaml.safe_load(saved_task.read_text()) if saved_task.is_file() else None
-    current = yaml.safe_load(SOURCE_CONFIG.read_text())
+    current = yaml.safe_load(task_config_path(task_name).read_text())
+    # Before heading control was added, fixed heading was implicit. Only
+    # accept the missing block as a whole, keeping all other config checks.
+    heading_keys = {
+        "heading_mode", "pure_axis_probability", "rc_yaw_rate_range",
+        "rc_turn_in_place_probability", "rc_steer_while_pull_probability",
+        "heading_turn_gain", "max_turn_yaw_rate", "backward_enter_deg",
+        "backward_exit_deg", "turn_stepping_radius",
+    }
+    legacy = (args.viser and saved is not None and "command" in saved
+              and heading_keys.isdisjoint(saved["command"]))
+    if legacy:
+        for key in heading_keys:
+            current["command"].pop(key, None)
     gait_enabled = replay_gait_enabled(saved, current, checkpoint)
 
     cfg = make_env_cfg(num_envs=1, seed=args.seed, student_train=True, randomize=False,
-                       gait_enabled=gait_enabled, student_variant=variant, torso_replay=torso)
+                       gait_enabled=gait_enabled, student_variant=variant, torso_replay=torso,
+                       task_name=task_name)
+    if legacy:
+        cfg.commands["settle"].legacy_heading = True
+        print("[Viser] Legacy checkpoint: fixed heading")
     cfg.auto_reset = bool(args.viser)
     cfg.episode_length_s = 3600. if args.viser else max(30., args.duration + .02)
     cfg.viewer.width, cfg.viewer.height = args.width, args.height
@@ -156,6 +179,8 @@ def main():
         checkpoint_phase(checkpoint, robot.joint_names)
         term = env.command_manager.get_term("settle")
         c = term.task
+        if args.carry_pose is not None:
+            c.set_eval_carry_pose(args.carry_pose)
         names = configure_load(c, args)
         term.proprio.noise_enabled = not args.no_sensor_noise
         env.reset()
@@ -597,9 +622,15 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 _apply_target_heading(0.0)
 
         print(f"[Viser] phase={phase} ({'teacher' if phase == 'train' else 'student'}), checkpoint={args.checkpoint}")
-        print(f"[Viser] server listening on http://{args.viser_host}:{args.viser_port}")
-        print(f"[Viser] local tunnel: ssh -N -L 127.0.0.1:18081:127.0.0.1:{args.viser_port} zjutrobot706")
-        print(f"[Viser] then open http://127.0.0.1:18081 in your browser (Ctrl+C to stop)")
+        port = server.get_port()
+        url = f"http://{args.viser_host}:{port}/"
+        print(f"[Viser] server listening on {url}", flush=True)
+        if args.open_browser:
+            import webbrowser
+            webbrowser.open_new_tab(url)
+        else:
+            print(f"[Viser] local tunnel: ssh -N -L 127.0.0.1:18081:127.0.0.1:{port} zjutrobot706")
+            print("[Viser] then open http://127.0.0.1:18081 in your browser (Ctrl+C to stop)")
         viewer = ViserPlayViewer(env, policy, frame_rate=1. / env.step_dt, viser_server=server)
         viewer.run()
     finally:
