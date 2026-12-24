@@ -427,13 +427,19 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 vert_n = float(getattr(task, "eval_carry_vertical_n", 0.0))
                 opp_n = float(getattr(task, "eval_carry_opposing_n", 0.0))
                 pose_lbl = getattr(task, "eval_carry_pose", None) or ("carry" if getattr(task, "carry_pose_enabled", False) else "default")
+                li, ri = getattr(task, "left_hand_force_idx", None), getattr(task, "right_hand_force_idx", None)
+                if li is not None and ri is not None:
+                    cur_hb = task._current_hand_b()[0]
+                    hand_sag_cm = float(((task.nominal_hand_b[0, li, 2] - cur_hb[li, 2]) + (task.nominal_hand_b[0, ri, 2] - cur_hb[ri, 2])) * 50.0)
+                else:
+                    hand_sag_cm = 0.0
                 telemetry_html.content = (
                     '<div style="font-size:0.85em;line-height:1.45;font-family:monospace;'
                     'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
                     f'<b>Root Vel:</b> [{vel[0]:+.3f}, {vel[1]:+.3f}] |v|={v_norm:.3f} m/s<br/>'
                     f'<b>Ref  Vel:</b> [{ref[0]:+.3f}, {ref[1]:+.3f}] |v|={r_norm:.3f} m/s<br/>'
                     f'<b>Pelvis Z:</b> {pelvis_z:.3f} m (ref={ref_z:.3f} m, drop={drop_cm:.1f} cm)<br/>'
-                    f'<b>Arm Trq :</b> W={w_max:.1f}/5 ({w_max/5.0*100:.0f}%) | S/E={s_max:.1f}/25 ({s_max/25.0*100:.0f}%)<br/>'
+                    f'<b>Hand Sag:</b> {hand_sag_cm:+.1f} cm | W={w_max:.1f}/5 ({w_max/5.0*100:.0f}%) S/E={s_max:.1f}/25 ({s_max/25.0*100:.0f}%)<br/>'
                     f'<b>Body Yaw:</b> {body_yaw_deg:+.1f} deg | RC wz: {rc_wz:+.2f} rad/s ({h_mode})<br/>'
                     f'<b>Net Force:</b> {f_norm:.1f} N (safe={float(task.safe_force_limit[0, 0]):.1f} N)<br/>'
                     f'<b>Carry   :</b> pose={pose_lbl} | Box={vert_n:.0f}N | Clamp=±{opp_n:.1f}N/h<br/>'
@@ -529,15 +535,15 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 options=("default", "nominal", "cradle", "clamp", "narrow", "wide", "low", "high"),
                 initial_value=init_carry_pose,
             )
-            box_weight_slider = server.gui.add_slider(
-                "Box Weight -Z (N total)", min=0.0, max=40.0, step=1.0, initial_value=0.0,
+            box_weight_slider = server.gui.add_number(
+                "Box Weight -Z (N total)", initial_value=0.0, min=0.0, step=5.0,
             )
             clamp_force_slider = server.gui.add_slider(
-                "Bilateral Clamp ±Y (N/hand)", min=0.0, max=15.0, step=0.5, initial_value=0.0,
+                "Bilateral Clamp ±Y (N/hand)", min=0.0, max=25.0, step=0.5, initial_value=0.0,
             )
             carry_buttons = server.gui.add_button_group(
                 "Quick Carry",
-                options=("Unload", "Box 20N", "Box 35N", "Clamp 10N", "Box20+Clamp10", "Box20+Pull20"),
+                options=("Unload", "Box 30N", "Box 60N", "Box 100N", "Clamp 10N", "Box40+Pull20"),
             )
 
         def _apply_gui_force(*_):
@@ -716,24 +722,24 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 mag_slider.value = 0.0
                 _apply_carry_loads()
                 _apply_gui_force()
-            elif choice == "Box 20N":
-                box_weight_slider.value = 20.0
+            elif choice == "Box 30N":
+                box_weight_slider.value = 30.0
                 clamp_force_slider.value = 0.0
                 _apply_carry_loads()
-            elif choice == "Box 35N":
-                box_weight_slider.value = 35.0
+            elif choice == "Box 60N":
+                box_weight_slider.value = 60.0
+                clamp_force_slider.value = 0.0
+                _apply_carry_loads()
+            elif choice == "Box 100N":
+                box_weight_slider.value = 100.0
                 clamp_force_slider.value = 0.0
                 _apply_carry_loads()
             elif choice == "Clamp 10N":
                 box_weight_slider.value = 0.0
                 clamp_force_slider.value = 10.0
                 _apply_carry_loads()
-            elif choice == "Box20+Clamp10":
-                box_weight_slider.value = 20.0
-                clamp_force_slider.value = 10.0
-                _apply_carry_loads()
-            elif choice == "Box20+Pull20":
-                box_weight_slider.value = 20.0
+            elif choice == "Box40+Pull20":
+                box_weight_slider.value = 40.0
                 clamp_force_slider.value = 0.0
                 _apply_carry_loads()
                 mode_select.value = "stable"
