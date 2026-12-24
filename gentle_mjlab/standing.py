@@ -296,6 +296,8 @@ class StandingImpedanceCommand(Command):
         self.carry_opposing_force_b = torch.zeros(shape, device=self.device)
         self.carry_pose_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.eval_carry_pose: str | None = None
+        self.eval_carry_vertical_n: float = 0.0
+        self.eval_carry_opposing_n: float = 0.0
         self.target_joint_pos = self.init_joint_pos.expand(self.num_envs, -1).clone()
         jmap = {name: i for i, name in enumerate(self.asset.joint_names)}
         self._carry_arm_joints = {
@@ -367,6 +369,35 @@ class StandingImpedanceCommand(Command):
         if preset is not None and preset not in self.CARRY_POSE_PRESETS:
             raise ValueError(f"Unknown carry pose preset {preset!r}; choose from {sorted(self.CARRY_POSE_PRESETS)}")
         self.eval_carry_pose = preset
+
+    def set_eval_carry_loads(self, vertical_n: float = 0.0, opposing_n: float = 0.0):
+        """Overlay deterministic box vertical weight (-Z total) and bilateral opposing clamp (±Y per hand)."""
+        if not (math.isfinite(vertical_n) and math.isfinite(opposing_n)) or vertical_n < 0.0 or opposing_n < 0.0:
+            raise ValueError("Carry overlay forces must be finite and non-negative")
+        if (vertical_n > 0.0 or opposing_n > 0.0) and (
+            getattr(self, "left_hand_force_idx", None) is None or getattr(self, "right_hand_force_idx", None) is None
+        ):
+            raise ValueError("Carry overlay forces require identifiable left and right hand bodies")
+        self.eval_carry_vertical_n = float(vertical_n)
+        self.eval_carry_opposing_n = float(opposing_n)
+
+    def _eval_carry_overlay_w(self):
+        vert = getattr(self, "eval_carry_vertical_n", 0.0)
+        opp = getattr(self, "eval_carry_opposing_n", 0.0)
+        if vert <= 0.0 and opp <= 0.0:
+            return None
+        li, ri = self.left_hand_force_idx, self.right_hand_force_idx
+        overlay = torch.zeros(self.num_envs, self.num_force_bodies, 3, device=self.device)
+        if vert > 0.0:
+            overlay[:, li, 2] = -0.5 * vert
+            overlay[:, ri, 2] = -0.5 * vert
+        if opp > 0.0:
+            opp_b = torch.zeros_like(overlay)
+            opp_b[:, li, 1] = opp
+            opp_b[:, ri, 1] = -opp
+            root_quat = self.asset.data.root_quat_w.unsqueeze(1)
+            overlay = overlay + quat_apply(root_quat, opp_b)
+        return overlay
 
     def sample_target_pose(self, env_ids: torch.Tensor):
         """Sample symmetric nominal upper-body pose for Plan B adjustable carry training."""
@@ -677,6 +708,9 @@ class StandingImpedanceCommand(Command):
         root_quat = self.asset.data.root_quat_w.unsqueeze(1)
         spring_w = quat_apply(root_quat, spring_b)
         load = torch.where(self._constant_mask()[:, None, None], self._constant_load_w(), spring_w)
+        overlay = self._eval_carry_overlay_w()
+        if overlay is not None:
+            load = load + overlay
         if getattr(self, "carry_load_enabled", False) and not self._is_stable_replay():
             scale = self.force_scale.unsqueeze(1)
             load = load + self.carry_vertical_force_w * scale + quat_apply(root_quat, self.carry_opposing_force_b * scale)
@@ -853,6 +887,9 @@ class StandingImpedanceCommand(Command):
         self.force_scale[:] = scale
         self.force_enable[:] = scale.unsqueeze(1) > 0.0
         self.force_enable[:] &= self.eval_force_body_mask.reshape(1, -1, 1)
+        if getattr(self, "eval_carry_vertical_n", 0.0) > 0.0 or getattr(self, "eval_carry_opposing_n", 0.0) > 0.0:
+            self.force_enable[:, self.left_hand_force_idx, 0] = True
+            self.force_enable[:, self.right_hand_force_idx, 0] = True
         self.force_kp = self.force_kp_nominal * self.force_enable * scale.unsqueeze(1)
         self.eval_force_step += 1
 
@@ -1185,6 +1222,9 @@ class StandingImpedanceCommand(Command):
         root_quat = self.asset.data.root_quat_w.unsqueeze(1)
         if self._is_stable_replay():
             self.force_applied_w[:] = self._stable_force_w()
+            overlay = self._eval_carry_overlay_w()
+            if overlay is not None:
+                self.force_applied_w += overlay
             self.force_applied_b[:] = quat_apply_inverse(root_quat, self.force_applied_w)
             self.force_apply_buffer[:, self.force_apply_idx_asset] = self.force_applied_w
             # Keep the requested load exact. It acts at each selected rigid

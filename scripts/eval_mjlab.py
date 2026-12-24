@@ -293,6 +293,10 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
         checkpoint_phase(checkpoint, robot.joint_names)
         term = env.command_manager.get_term("settle")
         task = term.task
+        if args.carry_pose is not None:
+            task.set_eval_carry_pose(args.carry_pose)
+        elif getattr(task, "carry_pose_enabled", False):
+            task.set_eval_carry_pose("nominal")
         # Default to interactive constant-force mode when launched with --viser and mode=off.
         if args.settle_force_mode == "off":
             args.settle_force_mode = "stable"
@@ -309,6 +313,33 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
         actor = actor_cls(obs, {"actor": ("policy", "priv")}, "actor",
                           env.action_manager.total_action_dim, **model_cfg).to(args.device).eval()
         actor.load_state_dict(checkpoint["actor_state_dict"], strict=True)
+
+        import mujoco
+        fk_model = copy(env.sim.mj_model)
+        fk_data = mujoco.MjData(fk_model)
+        fk_qpos_adrs = [
+            int(fk_model.jnt_qposadr[mujoco.mj_name2id(fk_model, mujoco.mjtObj.mjOBJ_JOINT, jn)])
+            for jn in robot.joint_names
+        ]
+        fk_pelvis_id = mujoco.mj_name2id(fk_model, mujoco.mjtObj.mjOBJ_BODY, "pelvis")
+        fk_force_body_ids = [
+            mujoco.mj_name2id(fk_model, mujoco.mjtObj.mjOBJ_BODY, robot.body_names[int(i)])
+            for i in task.force_apply_idx_asset.tolist()
+        ]
+        wrist_j_ids, _ = robot.find_joints(r".*_wrist_.*")
+        shoulder_j_ids, _ = robot.find_joints(r".*(shoulder|elbow).*")
+
+        def _compute_nominal_hand_b_for_pose(target_q_1d):
+            fk_data.qpos[:] = 0.0
+            fk_data.qpos[2] = 0.78
+            fk_data.qpos[3] = 1.0
+            q_np = target_q_1d.detach().cpu().numpy()
+            for adr, val in zip(fk_qpos_adrs, q_np):
+                fk_data.qpos[adr] = float(val)
+            mujoco.mj_forward(fk_model, fk_data)
+            pelvis_pos = fk_data.xpos[fk_pelvis_id]
+            rel = np.stack([fk_data.xpos[bid] - pelvis_pos for bid in fk_force_body_ids], axis=0)
+            return torch.tensor(rel, dtype=torch.float32, device=task.device)
 
         server = viser.ViserServer(host=args.viser_host, port=args.viser_port, label="G1 SETTLE")
         drag_handle = server.scene.add_transform_controls(
@@ -386,13 +417,26 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 body_yaw_deg = math.degrees(_body_yaw_rad())
                 rc_wz = float(task.eval_rc_yaw_rate or 0.0)
                 h_mode = getattr(task, "heading_mode", "fixed")
+                pelvis_z = float(robot.data.root_link_pos_w[0, 2])
+                ref_z = float(task.root_height_ref[0, 0])
+                base_z = float(getattr(task, "base_root_height_ref", task.root_height_ref)[0, 0])
+                drop_cm = max(0.0, (base_z - ref_z) * 100.0)
+                qfrc = robot.data.qfrc_actuator[0].abs().detach().cpu()
+                w_max = float(qfrc[wrist_j_ids].max()) if wrist_j_ids else 0.0
+                s_max = float(qfrc[shoulder_j_ids].max()) if shoulder_j_ids else 0.0
+                vert_n = float(getattr(task, "eval_carry_vertical_n", 0.0))
+                opp_n = float(getattr(task, "eval_carry_opposing_n", 0.0))
+                pose_lbl = getattr(task, "eval_carry_pose", None) or ("carry" if getattr(task, "carry_pose_enabled", False) else "default")
                 telemetry_html.content = (
                     '<div style="font-size:0.85em;line-height:1.45;font-family:monospace;'
                     'padding:4px 8px;background:rgba(0,0,0,0.05);border-radius:4px;">'
                     f'<b>Root Vel:</b> [{vel[0]:+.3f}, {vel[1]:+.3f}] |v|={v_norm:.3f} m/s<br/>'
                     f'<b>Ref  Vel:</b> [{ref[0]:+.3f}, {ref[1]:+.3f}] |v|={r_norm:.3f} m/s<br/>'
+                    f'<b>Pelvis Z:</b> {pelvis_z:.3f} m (ref={ref_z:.3f} m, drop={drop_cm:.1f} cm)<br/>'
+                    f'<b>Arm Trq :</b> W={w_max:.1f}/5 ({w_max/5.0*100:.0f}%) | S/E={s_max:.1f}/25 ({s_max/25.0*100:.0f}%)<br/>'
                     f'<b>Body Yaw:</b> {body_yaw_deg:+.1f} deg | RC wz: {rc_wz:+.2f} rad/s ({h_mode})<br/>'
                     f'<b>Net Force:</b> {f_norm:.1f} N (safe={float(task.safe_force_limit[0, 0]):.1f} N)<br/>'
+                    f'<b>Carry   :</b> pose={pose_lbl} | Box={vert_n:.0f}N | Clamp=±{opp_n:.1f}N/h<br/>'
                     f'<b>Inference:</b> {ms:.2f} ms ({hz:.0f} Hz)'
                     '</div>'
                 )
@@ -477,6 +521,23 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
             )
             turn_buttons = server.gui.add_button_group(
                 "Quick Turn", options=("Turn Left", "Stop Turn", "Turn Right", "Zero Heading"),
+            )
+        init_carry_pose = getattr(task, "eval_carry_pose", None) or ("nominal" if getattr(task, "carry_pose_enabled", False) else "default")
+        with server.gui.add_folder("Carry Box Test (Pose / Weight / Clamp)"):
+            carry_pose_select = server.gui.add_dropdown(
+                "Carry Pose",
+                options=("default", "nominal", "cradle", "clamp", "narrow", "wide", "low", "high"),
+                initial_value=init_carry_pose,
+            )
+            box_weight_slider = server.gui.add_slider(
+                "Box Weight -Z (N total)", min=0.0, max=40.0, step=1.0, initial_value=0.0,
+            )
+            clamp_force_slider = server.gui.add_slider(
+                "Bilateral Clamp ±Y (N/hand)", min=0.0, max=15.0, step=0.5, initial_value=0.0,
+            )
+            carry_buttons = server.gui.add_button_group(
+                "Quick Carry",
+                options=("Unload", "Box 20N", "Box 35N", "Clamp 10N", "Box20+Clamp10", "Box20+Pull20"),
             )
 
         def _apply_gui_force(*_):
@@ -620,6 +681,67 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
                 task.eval_rc_yaw_rate = 0.0
                 heading_slider.value = 0.0
                 _apply_target_heading(0.0)
+
+        def _apply_carry_pose(*_):
+            preset = carry_pose_select.value
+            task.set_eval_carry_pose(preset)
+            prev_enabled = getattr(task, "carry_pose_enabled", False)
+            task.carry_pose_enabled = True
+            task.sample_target_pose(torch.tensor([0], dtype=torch.long, device=task.device))
+            task.carry_pose_enabled = prev_enabled
+            new_nom = _compute_nominal_hand_b_for_pose(task.target_joint_pos[0])
+            task.nominal_hand_b[0] = new_nom
+            task.force_origin_b[0] = task.nominal_hand_b[0] + task.force_dir_b[0] * task.force_offset[0]
+
+        def _apply_carry_loads(*_):
+            task.set_eval_carry_loads(
+                vertical_n=float(box_weight_slider.value),
+                opposing_n=float(clamp_force_slider.value),
+            )
+
+        carry_pose_select.on_update(_apply_carry_pose)
+        box_weight_slider.on_update(_apply_carry_loads)
+        clamp_force_slider.on_update(_apply_carry_loads)
+
+        @carry_buttons.on_click
+        def _(event):
+            choice = event.target.value
+            if drag_state["enabled"]:
+                drag_checkbox.value = False
+                drag_state["enabled"] = False
+                drag_handle.visible = False
+            if choice == "Unload":
+                box_weight_slider.value = 0.0
+                clamp_force_slider.value = 0.0
+                mag_slider.value = 0.0
+                _apply_carry_loads()
+                _apply_gui_force()
+            elif choice == "Box 20N":
+                box_weight_slider.value = 20.0
+                clamp_force_slider.value = 0.0
+                _apply_carry_loads()
+            elif choice == "Box 35N":
+                box_weight_slider.value = 35.0
+                clamp_force_slider.value = 0.0
+                _apply_carry_loads()
+            elif choice == "Clamp 10N":
+                box_weight_slider.value = 0.0
+                clamp_force_slider.value = 10.0
+                _apply_carry_loads()
+            elif choice == "Box20+Clamp10":
+                box_weight_slider.value = 20.0
+                clamp_force_slider.value = 10.0
+                _apply_carry_loads()
+            elif choice == "Box20+Pull20":
+                box_weight_slider.value = 20.0
+                clamp_force_slider.value = 0.0
+                _apply_carry_loads()
+                mode_select.value = "stable"
+                body_select.value = "both_hands"
+                mag_slider.value = 10.0  # 10 N/hand * 2 hands = 20 N total +X pull
+                yaw_slider.value = 0.0
+                pitch_slider.value = 0.0
+                _apply_gui_force()
 
         print(f"[Viser] phase={phase} ({'teacher' if phase == 'train' else 'student'}), checkpoint={args.checkpoint}")
         port = server.get_port()

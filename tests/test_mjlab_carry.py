@@ -247,6 +247,55 @@ class CarryTaskUnitTests(unittest.TestCase):
         pen, _ = c.force_exd_penalty()
         self.assertAlmostEqual(pen[0, 0].item(), 0.0, places=6)
 
+    def test_eval_carry_overlay_combines_box_weight_clamp_and_stable_pull(self):
+        c = _make_mock_command(
+            num_envs=1,
+            anisotropic_admittance=True,
+            dual_spring_height=True,
+            leg_stiffness=1200.0,
+            pelvis_height_alpha=1.0,
+        )
+        c.eval_safe_force = 10.0
+        c.safe_force_limit[:] = 10.0
+        c.set_eval_force_schedule("stable", start_s=0.0)
+        c.set_eval_stable_force(0.0, [1.0, 0.0, 0.0])
+        c.eval_force_body_mask[:] = False
+        c.eval_force_body_mask[c.left_hand_force_idx] = True
+        c.eval_force_body_mask[c.right_hand_force_idx] = True
+
+        # Pure box weight 24 N + bilateral clamp ±12 N/hand -> zero planar net force, pelvis drops 2 cm.
+        c.set_eval_carry_loads(vertical_n=24.0, opposing_n=12.0)
+        c.before_update()
+        c.step(0)
+        torch.testing.assert_close(
+            c.force_applied_w[0, c.left_hand_force_idx],
+            torch.tensor([0.0, 12.0, -12.0]),
+            atol=1e-5, rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            c.force_applied_w[0, c.right_hand_force_idx],
+            torch.tensor([0.0, -12.0, -12.0]),
+            atol=1e-5, rtol=1e-5,
+        )
+        torch.testing.assert_close(c.root_vel_ref_w, torch.zeros(1, 3))
+        self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78 - 0.02, places=5)
+
+        # Adding +10 N/hand (+20 N total) +X pull keeps box weight & clamp while triggering +X following.
+        c.set_eval_stable_force(10.0, [1.0, 0.0, 0.0])
+        c.before_update()
+        c.step(0)
+        torch.testing.assert_close(
+            c.force_applied_w[0, c.left_hand_force_idx],
+            torch.tensor([10.0, 12.0, -12.0]),
+            atol=1e-5, rtol=1e-5,
+        )
+        torch.testing.assert_close(
+            c.force_applied_w[0, c.right_hand_force_idx],
+            torch.tensor([10.0, -12.0, -12.0]),
+            atol=1e-5, rtol=1e-5,
+        )
+        self.assertGreater(c.root_vel_ref_w[0, 0].item(), 0.0)
+
     def test_arm_posture_rewards_track_target_carry_pose_and_arm_torque_penalizes_saturation(self):
         import re
         c = _make_mock_command(num_envs=2, carry_pose_enabled=True)
