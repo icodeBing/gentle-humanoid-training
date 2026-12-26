@@ -82,7 +82,8 @@ class SettleCommand(CommandTerm):
         for value in (c.root_vel_ref_w, c.follow_input_force_w, c.follow_excess_force_w,
                       c.force_applied_w, c.force_applied_b, c._cum_error, c.eval_force_step,
                       c.rc_yaw_rate, c.rc_yaw_rate_active, c.target_yaw_rate, c.pull_angle_error,
-                      c.carry_vertical_force_w, c.carry_opposing_force_b):
+                      c.carry_vertical_force_w, c.carry_opposing_force_b,
+                      c.vert_age, c.vert_start_force_w, c.vert_target_force_w, c.vert_current_force_w):
             value[env_ids] = 0
         c.rc_active[env_ids] = False
         c.backward_mode[env_ids] = False

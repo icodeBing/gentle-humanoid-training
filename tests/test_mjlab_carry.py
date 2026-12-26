@@ -6,6 +6,7 @@ import unittest
 import torch
 
 from gentle_mjlab.env_cfg import make_env_cfg, regularization
+from gentle_mjlab.gait_reward import LowerBodyVariablePosture
 from gentle_mjlab.learning import SettleActor, runner_config
 from gentle_mjlab.standing import StandingImpedanceCommand
 from gentle_mjlab.symmetry import G1SettleMirrorHelper
@@ -215,6 +216,146 @@ class CarryTaskUnitTests(unittest.TestCase):
         # Unloading restores base standing height.
         c._update_body_reference(torch.zeros_like(loads))
         self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78, places=5)
+
+    def test_threshold_pelvis_squat_deadzone_and_relief_recovery(self):
+        c = _make_mock_command(
+            num_envs=1,
+            anisotropic_admittance=True,
+            arm_z_stiffness=800.0,
+            dual_spring_height=True,
+            pelvis_drop_threshold=12.0,
+            leg_stiffness=500.0,
+            pelvis_max_drop=0.08,
+            pelvis_height_alpha=1.0,
+            stand_height_sigma=0.03,
+        )
+        loads = torch.zeros(1, 6, 3)
+        # Below threshold (10 N <= 12 N): strictly 0 pelvis drop (upright).
+        loads[0, 4, 2] = -5.0
+        loads[0, 5, 2] = -5.0
+        c._update_body_reference(loads)
+        self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78, places=5)
+
+        # Above threshold (32 N -> 20 N excess / 500 = 0.04 m drop).
+        loads[0, 4, 2] = -16.0
+        loads[0, 5, 2] = -16.0
+        c._update_body_reference(loads)
+        self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78 - 0.04, places=5)
+
+        # Partner lifts half the load (down to 16 N -> 4 N excess / 500 = 0.008 m drop -> pelvis rises).
+        loads[0, 4, 2] = -8.0
+        loads[0, 5, 2] = -8.0
+        c._update_body_reference(loads)
+        self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78 - 0.008, places=5)
+
+        # Full relief below threshold (8 N <= 12 N) -> returns to full standing height.
+        loads[0, 4, 2] = -4.0
+        loads[0, 5, 2] = -4.0
+        c._update_body_reference(loads)
+        self.assertAlmostEqual(c.root_height_ref[0, 0].item(), 0.78, places=5)
+
+    def test_async_vertical_channel_decouples_from_horizontal_and_caps_independently(self):
+        torch.manual_seed(0)
+        c = _make_mock_command(
+            num_envs=16,
+            carry_pose_enabled=True,
+            carry_default_pose_prob=0.0,
+            carry_load_enabled=True,
+            carry_async_vertical=True,
+            carry_vertical_load_prob=1.0,
+            carry_vertical_load_range=(15.0, 45.0),
+            carry_vertical_hold_range=(10, 15),
+            carry_vertical_ramp_range=(5, 10),
+            carry_vertical_fast_ramp_range=(2, 4),
+            carry_vertical_fast_ramp_prob=0.5,
+            anisotropic_admittance=True,
+            net_force_limit=60.0,
+            net_vertical_force_limit=65.0,
+            pelvis_drop_threshold=12.0,
+        )
+        c.carry_pose_active[:] = True
+        c.load_curriculum_scale = 1.0
+        c.force_reset(torch.arange(16))
+        # Freeze horizontal force_scale at 0 while advancing async vertical timeline:
+        # vertical loads must still ramp up independently of horizontal events.
+        c.force_scale.zero_()
+        c._horiz_force_enable.zero_()
+        for _ in range(12):
+            c._update_async_vertical()
+        vert_mag = (-c.vert_current_force_w.sum(dim=1)[:, 2])
+        self.assertTrue((vert_mag > 10.0).all().item())
+        self.assertTrue(c.force_enable[:, c.left_hand_force_idx, 0].all().item())
+        self.assertTrue(c.force_enable[:, c.right_hand_force_idx, 0].all().item())
+
+        # Independent XY/Z capping: adding 50 N vertical load must NOT attenuate a 30 N horizontal pull.
+        c.load_is_constant[:] = True
+        c.force_scale[:] = 1.0
+        c.constant_force_w.zero_()
+        c.constant_force_w[:, c.left_hand_force_idx, 0] = 15.0
+        c.constant_force_w[:, c.right_hand_force_idx, 0] = 15.0
+        c.force_enable[:, c.left_hand_force_idx, 0] = True
+        c.force_enable[:, c.right_hand_force_idx, 0] = True
+        c.carry_opposing_force_b.zero_()
+        c.vert_current_force_w.zero_()
+        c.vert_current_force_w[:, c.left_hand_force_idx, 2] = -25.0
+        c.vert_current_force_w[:, c.right_hand_force_idx, 2] = -25.0
+        load_w = c._physical_load_w(c._current_hand_b())
+        net = load_w.sum(dim=1)
+        torch.testing.assert_close(net[:, 0], torch.full((16,), 30.0), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(net[:, 2], torch.full((16,), -50.0), atol=1e-4, rtol=1e-4)
+
+        # When vertical load returns to 0, force_enable reverts to _horiz_force_enable cleanly.
+        c._horiz_force_enable.zero_()
+        c.vert_start_force_w.zero_()
+        c.vert_target_force_w.zero_()
+        c.vert_age.zero_()
+        c.vert_ramp_steps.fill_(1)
+        c.vert_hold_steps.fill_(100)
+        c._update_async_vertical()
+        self.assertFalse(c.force_enable.any().item())
+
+    def test_lower_body_posture_relaxes_only_sagittal_joints_during_squat(self):
+        c = _make_mock_command(
+            num_envs=2,
+            dual_spring_height=True,
+            pelvis_drop_threshold=12.0,
+            leg_stiffness=500.0,
+            stand_height_sigma=0.03,
+        )
+        # Env 0: upright target (0 drop); Env 1: squatting target (5 cm drop).
+        c.root_height_ref[0, 0] = 0.78
+        c.root_height_ref[1, 0] = 0.73
+        robot = c.env.scene["robot"]
+        # Give both envs a symmetric squat bend on knees (+0.4 rad), hips (-0.2 rad), ankles (-0.2 rad).
+        q_squat = robot.data.default_joint_pos.clone()
+        for side in ("left_", "right_"):
+            q_squat[:, G1_JOINTS.index(f"{side}knee_joint")] += 0.40
+            q_squat[:, G1_JOINTS.index(f"{side}hip_pitch_joint")] -= 0.20
+            q_squat[:, G1_JOINTS.index(f"{side}ankle_pitch_joint")] -= 0.20
+        robot.data.joint_pos = q_squat
+        env = SimpleNamespace(
+            device="cpu",
+            scene={"robot": robot},
+            command_manager=SimpleNamespace(get_term=lambda name: SimpleNamespace(task=c)),
+        )
+        posture = LowerBodyVariablePosture(None, env)
+        r = posture(env, walking_threshold=0.05, squat_relax_std=0.80, squat_relax_drop_m=0.02)
+        # Env 0 (no squat target) is heavily penalized for squatting; Env 1 (squat target) stays > 0.85.
+        self.assertLess(r[0].item(), 0.01)
+        self.assertGreater(r[1].item(), 0.85)
+        # Non-sagittal roll deviation must still be strictly penalized even while squatting.
+        q_bad_roll = robot.data.default_joint_pos.clone()
+        q_bad_roll[:, G1_JOINTS.index("left_hip_roll_joint")] += 0.25
+        robot.data.joint_pos = q_bad_roll
+        r_roll = posture(env, walking_threshold=0.05, squat_relax_std=0.80, squat_relax_drop_m=0.02)
+        self.assertLess(r_roll[1].item(), 0.25)
+
+        # Verify solo_under preset is registered and exact.
+        c.carry_pose_enabled = True
+        c.set_eval_carry_pose("solo_under")
+        c.sample_target_pose(torch.tensor([0]))
+        self.assertAlmostEqual(c.target_joint_pos[0, G1_JOINTS.index("left_shoulder_pitch_joint")].item(), -0.77, places=5)
+        self.assertAlmostEqual(c.target_joint_pos[0, G1_JOINTS.index("right_wrist_roll_joint")].item(), -0.95, places=5)
 
     def test_additive_opposing_clamp_forces_cancel_net_planar_load(self):
         c = _make_mock_command(

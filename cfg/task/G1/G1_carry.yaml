@@ -66,34 +66,45 @@ command:
   # ---- Collaborative box-carrying task extensions (Plan B: adjustable pose + axis decoupling) ----
   # 1) Plan B: randomize nominal upper-body pose fed into target_joint_pos_obs().
   #    Keep 25% original default hanging-arm pose to preserve baseline hand-guiding compliance;
-  #    sample 75% L-shaped cradle / opposing-clamp carry poses (width ~24..46 cm, zero self-collision).
+  #    sample 75% carry poses covering side-clamp, nominal cradle, and deep-elbow forearm under-carry (soloUnder).
   carry_pose_enabled: true
   carry_default_pose_prob: 0.25
-  carry_shoulder_pitch_range: [-0.28, 0.12]
-  carry_shoulder_roll_range: [0.14, 0.26]
-  carry_shoulder_yaw_range: [-0.25, 0.20]
-  carry_elbow_range: [-0.12, 0.28]
-  carry_wrist_roll_range: [-0.60, 0.60]
-  carry_wrist_pitch_range: [-0.15, 0.15]
+  carry_shoulder_pitch_range: [-0.85, 0.15]
+  carry_shoulder_roll_range: [0.12, 0.30]
+  carry_shoulder_yaw_range: [-0.26, 0.22]
+  carry_elbow_range: [-0.15, 0.70]
+  carry_wrist_roll_range: [-0.65, 1.05]
+  carry_wrist_pitch_range: [-0.20, 0.35]
 
   # 2) Spring B axis decoupling: keep low F_safe compliance on horizontal xy,
-  #    use high vertical stiffness k_z & higher anti-sag force cap on z.
+  #    use high vertical stiffness k_z & independent vertical resultant cap on z.
   anisotropic_admittance: true
-  arm_z_stiffness: 600.0
+  arm_z_stiffness: 800.0
   arm_z_force_limit: 45.0
+  net_vertical_force_limit: 65.0
 
-  # 3) Dual-spring upper/lower-body load sharing: alpha_z = k_z / (k_z + k_leg)
-  #    adjusts root_height_ref downward smoothly under vertical payload F_z.
+  # 3) Threshold-triggered vertical leg compliance (deadzone spring):
+  #    F_down <= 12 N (~1.2 kg) -> crisp upright stance (0 drop);
+  #    F_down > 12 N -> pelvis drops smoothly at (F_down - 12) / 500 up to 8 cm
+  #    (2 kg -> 1.5 cm, 3 kg -> 3.5 cm, 4 kg -> 5.5 cm, 5 kg -> 7.4 cm), and rises on relief.
   dual_spring_height: true
-  leg_stiffness: 1200.0
+  pelvis_drop_threshold: 12.0
+  leg_stiffness: 500.0
   pelvis_max_drop: 0.08
   pelvis_height_alpha: 0.15
+  stand_height_sigma: 0.03
 
-  # 4) Spring A additive carry loads (keeps all original random springs & constant pulls,
-  #    adds vertical downward box weight + zero-net opposing bilateral clamp forces).
+  # 4) Spring A additive carry loads with independent async vertical timeline:
+  #    decouples vertical loading/unloading from horizontal pulling so the policy covers
+  #    squat-then-walk, walk-then-sudden-load-squat, and mid-walk lift-relief rise.
   carry_load_enabled: true
-  carry_vertical_load_prob: 0.65
-  carry_vertical_load_range: [4.0, 40.0]
+  carry_async_vertical: true
+  carry_vertical_load_prob: 0.75
+  carry_vertical_load_range: [4.0, 50.0]
+  carry_vertical_hold_range: [100, 350]
+  carry_vertical_ramp_range: [20, 75]
+  carry_vertical_fast_ramp_range: [5, 15]
+  carry_vertical_fast_ramp_prob: 0.30
   carry_opposing_load_prob: 0.35
   carry_opposing_force_range: [3.0, 15.0]
 
@@ -150,7 +161,7 @@ reward:
     active_point_displacement_error: {weight: 1.0}
     force_reward: {weight: 1.0}
     force_exd_penalty: {weight: 0.5}
-    stand_height: {weight: 2.5}
+    stand_height: {weight: 3.5}
     stand_upright: {weight: 2.0}
     stand_lower_body: {weight: 0.5}
     body_yield_velocity: {weight: 8.0}
@@ -200,7 +211,7 @@ mjlab_gait:
   command_threshold_m_s: 0.05
 
 mjlab_posture:
-  lower_body_pose: {weight: 1.0, walking_threshold: 0.05}
+  lower_body_pose: {weight: 1.0, walking_threshold: 0.05, squat_relax_std: 0.80, squat_relax_drop_m: 0.02}
   torso_upright: {weight: 2.0}
   torso_ang_vel: {weight: 0.05}
   heading_error: {weight: 4.0}

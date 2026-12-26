@@ -281,9 +281,14 @@ def make_env_cfg(num_envs=1024, seed=0, student_train=False, curriculum_steps=50
         rewards["gait"] = RewardTermCfg(func=GaitReward, weight=1., params=source["mjlab_gait"])
         for name, params in source.get("mjlab_posture", {}).items():
             if name == "lower_body_pose":
+                lb_params = {"walking_threshold": params.get("walking_threshold", 0.05)}
+                if "squat_relax_std" in params:
+                    lb_params["squat_relax_std"] = params["squat_relax_std"]
+                if "squat_relax_drop_m" in params:
+                    lb_params["squat_relax_drop_m"] = params["squat_relax_drop_m"]
                 rewards[name] = RewardTermCfg(
                     func=LowerBodyVariablePosture, weight=params["weight"],
-                    params={"walking_threshold": params.get("walking_threshold", 0.05)},
+                    params=lb_params,
                 )
             else:
                 extra = {k: v for k, v in params.items() if k != "weight"}

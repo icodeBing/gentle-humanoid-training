@@ -46,7 +46,7 @@ def parse_args(argv=None):
     parser.add_argument("--settle-spring-offset", type=float, default=.2)
     parser.add_argument("--task", choices=("settle", "carry"),
                         help="Override replay task preset (defaults to checkpoint task or 'settle')")
-    parser.add_argument("--carry-pose", choices=("default", "nominal", "low", "high", "narrow", "wide", "clamp", "cradle"),
+    parser.add_argument("--carry-pose", choices=("default", "nominal", "low", "high", "narrow", "wide", "clamp", "cradle", "solo_under"),
                         help="Fix upper-body nominal pose preset during carry replay")
     args = parser.parse_args(argv)
     if not args.checkpoint.is_file():
@@ -532,7 +532,7 @@ def _run_viser(args, cfg, env_cls, checkpoint, phase,
         with server.gui.add_folder("Carry Box Test (Pose / Weight / Clamp)"):
             carry_pose_select = server.gui.add_dropdown(
                 "Carry Pose",
-                options=("default", "nominal", "cradle", "clamp", "narrow", "wide", "low", "high"),
+                options=("default", "nominal", "cradle", "clamp", "narrow", "wide", "low", "high", "solo_under"),
                 initial_value=init_carry_pose,
             )
             box_weight_slider = server.gui.add_number(

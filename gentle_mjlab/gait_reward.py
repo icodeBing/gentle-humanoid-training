@@ -101,11 +101,21 @@ def resolve_joint_stds(joint_names, std_map):
     return ids, stds
 
 
+G1_STD_SQUAT_SCALE = {
+    r".*hip_pitch.*": 0.60,
+    r".*knee.*": 1.00,
+    r".*ankle_pitch.*": 0.60,
+    r".*": 0.0,
+}
+
+
 def variable_posture_reward(joint_pos, default_pos, target_speed, std_standing, std_walking,
-                            walking_threshold=0.05):
+                            walking_threshold=0.05, squat_std=None):
     """Official mjlab variable_posture: exp(-mean((q - q_def)^2 / std^2))."""
     walking = (target_speed >= walking_threshold).to(joint_pos.dtype).reshape(-1, 1)
     std = std_standing * (1. - walking) + std_walking * walking
+    if squat_std is not None:
+        std = torch.maximum(std, squat_std)
     err_sq = (joint_pos - default_pos).square()
     return torch.exp(-(err_sq / std.square()).mean(dim=-1))
 
@@ -118,17 +128,26 @@ class LowerBodyVariablePosture:
         robot = env.scene["robot"]
         ids, walk_stds = resolve_joint_stds(robot.joint_names, G1_STD_WALKING)
         _, stand_stds = resolve_joint_stds(robot.joint_names, G1_STD_STANDING)
+        _, squat_scales = resolve_joint_stds(robot.joint_names, G1_STD_SQUAT_SCALE)
         self.joint_ids = torch.tensor(ids, device=env.device, dtype=torch.long)
         self.std_standing = torch.tensor(stand_stds, device=env.device, dtype=torch.float32).unsqueeze(0)
         self.std_walking = torch.tensor(walk_stds, device=env.device, dtype=torch.float32).unsqueeze(0)
+        self.squat_std_unit = torch.tensor(squat_scales, device=env.device, dtype=torch.float32).unsqueeze(0)
 
-    def __call__(self, env, walking_threshold=0.05):
+    def __call__(self, env, walking_threshold=0.05, squat_relax_std=0.0, squat_relax_drop_m=0.02):
         robot = env.scene["robot"]
         target_speed = self.task.effective_stepping_speed()
+        squat_std = None
+        if squat_relax_std > 0.0 and getattr(self.task, "dual_spring_height", False):
+            target_h = self.task._reward_value("root_height", self.task.root_height_ref)
+            pelvis_drop = (self.task.base_root_height_ref - target_h).clamp_min(0.0)
+            alpha = (pelvis_drop / max(float(squat_relax_drop_m), 1e-4)).clamp(0.0, 1.0)
+            squat_std = alpha * self.squat_std_unit * float(squat_relax_std)
         return variable_posture_reward(
             robot.data.joint_pos[:, self.joint_ids],
             robot.data.default_joint_pos[:, self.joint_ids],
             target_speed, self.std_standing, self.std_walking, walking_threshold,
+            squat_std=squat_std,
         )
 
 

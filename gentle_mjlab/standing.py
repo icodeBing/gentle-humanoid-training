@@ -84,13 +84,21 @@ class StandingImpedanceCommand(Command):
         anisotropic_admittance: bool = False,
         arm_z_stiffness: float = 600.0,
         arm_z_force_limit: float = 45.0,
+        net_vertical_force_limit: float | None = None,
         dual_spring_height: bool = False,
+        pelvis_drop_threshold: float = 0.0,
         leg_stiffness: float = 1200.0,
         pelvis_max_drop: float = 0.08,
         pelvis_height_alpha: float = 0.15,
+        stand_height_sigma: float = 0.08,
         carry_load_enabled: bool = False,
+        carry_async_vertical: bool = False,
         carry_vertical_load_prob: float = 0.65,
         carry_vertical_load_range: tuple[float, float] = (4.0, 40.0),
+        carry_vertical_hold_range: tuple[int, int] = (100, 350),
+        carry_vertical_ramp_range: tuple[int, int] = (20, 75),
+        carry_vertical_fast_ramp_range: tuple[int, int] = (5, 15),
+        carry_vertical_fast_ramp_prob: float = 0.30,
         carry_opposing_load_prob: float = 0.35,
         carry_opposing_force_range: tuple[float, float] = (3.0, 15.0),
         **kwargs,
@@ -185,22 +193,39 @@ class StandingImpedanceCommand(Command):
         self.anisotropic_admittance = bool(anisotropic_admittance)
         self.arm_z_stiffness = float(arm_z_stiffness)
         self.arm_z_force_limit = float(arm_z_force_limit)
+        self.net_vertical_force_limit = (
+            self.net_force_limit
+            if net_vertical_force_limit is None
+            else torch.as_tensor(float(net_vertical_force_limit), device=self.device)
+        )
         self.dual_spring_height = bool(dual_spring_height)
+        self.pelvis_drop_threshold = float(pelvis_drop_threshold)
         self.leg_stiffness = float(leg_stiffness)
         self.pelvis_max_drop = float(pelvis_max_drop)
         self.pelvis_height_alpha = float(pelvis_height_alpha)
+        self.stand_height_sigma = float(stand_height_sigma)
         self.carry_load_enabled = bool(carry_load_enabled)
+        self.carry_async_vertical = bool(carry_async_vertical)
         self.carry_vertical_load_prob = float(carry_vertical_load_prob)
         self.carry_vertical_load_range = tuple(float(x) for x in carry_vertical_load_range)
+        self.carry_vertical_hold_range = tuple(int(x) for x in carry_vertical_hold_range)
+        self.carry_vertical_ramp_range = tuple(int(x) for x in carry_vertical_ramp_range)
+        self.carry_vertical_fast_ramp_range = tuple(int(x) for x in carry_vertical_fast_ramp_range)
+        self.carry_vertical_fast_ramp_prob = float(carry_vertical_fast_ramp_prob)
         self.carry_opposing_load_prob = float(carry_opposing_load_prob)
         self.carry_opposing_force_range = tuple(float(x) for x in carry_opposing_force_range)
         if not 0.0 <= self.carry_default_pose_prob <= 1.0:
             raise ValueError("carry_default_pose_prob must be in [0, 1]")
         if self.arm_z_stiffness <= 0.0 or self.arm_z_force_limit <= 0.0:
             raise ValueError("arm_z_stiffness and arm_z_force_limit must be positive")
-        if self.leg_stiffness <= 0.0 or self.pelvis_max_drop < 0.0 or not 0.0 < self.pelvis_height_alpha <= 1.0:
+        if (self.leg_stiffness <= 0.0 or self.pelvis_max_drop < 0.0
+                or self.pelvis_drop_threshold < 0.0
+                or not 0.0 < self.pelvis_height_alpha <= 1.0
+                or self.stand_height_sigma <= 0.0):
             raise ValueError("Invalid dual-spring height parameters")
-        if not (0.0 <= self.carry_vertical_load_prob <= 1.0 and 0.0 <= self.carry_opposing_load_prob <= 1.0):
+        if not (0.0 <= self.carry_vertical_load_prob <= 1.0
+                and 0.0 <= self.carry_opposing_load_prob <= 1.0
+                and 0.0 <= self.carry_vertical_fast_ramp_prob <= 1.0):
             raise ValueError("Carry load probabilities must be in [0, 1]")
 
         body_ids = [
@@ -238,6 +263,7 @@ class StandingImpedanceCommand(Command):
         self.force_kp_nominal = torch.zeros(self.num_envs, self.num_force_bodies, 1, device=self.device)
         self.force_kp = torch.zeros(self.num_envs, self.num_force_bodies, 1, device=self.device)
         self.force_enable = torch.zeros(self.num_envs, self.num_force_bodies, 1, dtype=torch.bool, device=self.device)
+        self._horiz_force_enable = torch.zeros_like(self.force_enable)
         self.force_timer = torch.zeros(self.num_envs, dtype=torch.int32, device=self.device)
         self.force_ramp_timer = torch.zeros(self.num_envs, dtype=torch.int32, device=self.device)
         self.force_ramp_total = torch.ones(self.num_envs, dtype=torch.int32, device=self.device)
@@ -291,9 +317,15 @@ class StandingImpedanceCommand(Command):
         self.eval_rc_yaw_rate: float | None = None
         self.metric_sums = torch.zeros(16, device=self.device)
         self.threshold_metric_sums = torch.zeros(6, device=self.device)
-        self.carry_metric_sums = torch.zeros(4, device=self.device)
+        self.carry_metric_sums = torch.zeros(6, device=self.device)
         self.carry_vertical_force_w = torch.zeros(shape, device=self.device)
         self.carry_opposing_force_b = torch.zeros(shape, device=self.device)
+        self.vert_age = torch.zeros(self.num_envs, dtype=torch.long, device=self.device)
+        self.vert_ramp_steps = torch.ones(self.num_envs, dtype=torch.long, device=self.device)
+        self.vert_hold_steps = torch.ones(self.num_envs, dtype=torch.long, device=self.device)
+        self.vert_start_force_w = torch.zeros(shape, device=self.device)
+        self.vert_target_force_w = torch.zeros(shape, device=self.device)
+        self.vert_current_force_w = torch.zeros(shape, device=self.device)
         self.carry_pose_active = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
         self.eval_carry_pose: str | None = None
         self.eval_carry_vertical_n: float = 0.0
@@ -363,6 +395,7 @@ class StandingImpedanceCommand(Command):
         "wide":    {"shoulder_pitch": -0.10, "shoulder_roll": 0.24, "shoulder_yaw": 0.20, "elbow": 0.05, "wrist_roll": -0.35, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
         "clamp":   {"shoulder_pitch": -0.10, "shoulder_roll": 0.16, "shoulder_yaw": -0.20, "elbow": 0.05, "wrist_roll": 0.55, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
         "cradle":  {"shoulder_pitch": -0.10, "shoulder_roll": 0.16, "shoulder_yaw": 0.00, "elbow": 0.05, "wrist_roll": -0.55, "wrist_pitch": 0.00, "wrist_yaw": 0.00},
+        "solo_under": {"shoulder_pitch": -0.77, "shoulder_roll": 0.17, "shoulder_yaw": -0.24, "elbow": 0.62, "wrist_roll": 0.95, "wrist_pitch": 0.22, "wrist_yaw": 0.00},
     }
 
     def set_eval_carry_pose(self, preset: str | None):
@@ -545,25 +578,27 @@ class StandingImpedanceCommand(Command):
                     self.constant_force_w[lids] = l_dir.unsqueeze(1) * (l_newtons / l_mask.sum(dim=1).clamp_min(1.0)).unsqueeze(1) * l_mask
 
         if getattr(self, "carry_load_enabled", False):
-            self.carry_vertical_force_w[env_ids] = 0.0
+            if not getattr(self, "carry_async_vertical", False):
+                self.carry_vertical_force_w[env_ids] = 0.0
             self.carry_opposing_force_b[env_ids] = 0.0
             if random_sched:
                 # Only apply box vertical/opposing loads to environments in carry pose
                 # (keeping the 25% default-pose fraction identical to baseline settle).
                 eligible = self.carry_pose_active[env_ids] if getattr(self, "carry_pose_enabled", False) else torch.ones(n, dtype=torch.bool, device=self.device)
                 li, ri = self.left_hand_force_idx, self.right_hand_force_idx
-                # Additive vertical downward payload (shared across both hands with slight 40-60% split).
-                use_vert = eligible & (torch.rand(n, device=self.device) < self.carry_vertical_load_prob)
-                if use_vert.any():
-                    vids = env_ids[use_vert]
-                    m = vids.numel()
-                    v_lo, v_hi = self.carry_vertical_load_range
-                    total_fz = (v_lo + (v_hi - v_lo) * torch.rand(m, device=self.device)) * self.load_curriculum_scale
-                    split = torch.empty(m, device=self.device).uniform_(0.40, 0.60)
-                    self.carry_vertical_force_w[vids, li, 2] = -total_fz * split
-                    self.carry_vertical_force_w[vids, ri, 2] = -total_fz * (1.0 - split)
-                    self.force_enable[vids, li, 0] = True
-                    self.force_enable[vids, ri, 0] = True
+                # Additive vertical downward payload (when sync mode; async mode updates on its own clock).
+                if not getattr(self, "carry_async_vertical", False):
+                    use_vert = eligible & (torch.rand(n, device=self.device) < self.carry_vertical_load_prob)
+                    if use_vert.any():
+                        vids = env_ids[use_vert]
+                        m = vids.numel()
+                        v_lo, v_hi = self.carry_vertical_load_range
+                        total_fz = (v_lo + (v_hi - v_lo) * torch.rand(m, device=self.device)) * self.load_curriculum_scale
+                        split = torch.empty(m, device=self.device).uniform_(0.40, 0.60)
+                        self.carry_vertical_force_w[vids, li, 2] = -total_fz * split
+                        self.carry_vertical_force_w[vids, ri, 2] = -total_fz * (1.0 - split)
+                        self.force_enable[vids, li, 0] = True
+                        self.force_enable[vids, ri, 0] = True
                 # Additive zero-net bilateral opposing clamp reaction (left +y, right -y in body frame).
                 use_opp = eligible & (torch.rand(n, device=self.device) < self.carry_opposing_load_prob)
                 if use_opp.any():
@@ -575,6 +610,77 @@ class StandingImpedanceCommand(Command):
                     self.carry_opposing_force_b[oids, ri, 1] = -f_opp
                     self.force_enable[oids, li, 0] = True
                     self.force_enable[oids, ri, 0] = True
+        self._horiz_force_enable[env_ids] = self.force_enable[env_ids]
+
+    def _sample_vertical_segment(self, env_ids: torch.Tensor):
+        """Sample an independent vertical-load transition for async carry training."""
+        n = env_ids.numel()
+        if n == 0:
+            return
+        self.vert_start_force_w[env_ids] = self.vert_current_force_w[env_ids]
+        self.vert_target_force_w[env_ids] = 0.0
+        self.vert_age[env_ids] = 0
+        self.vert_hold_steps[env_ids] = torch.randint(
+            self.carry_vertical_hold_range[0], self.carry_vertical_hold_range[1] + 1,
+            (n,), device=self.device, dtype=self.vert_hold_steps.dtype,
+        )
+        slow_ramp = torch.randint(
+            self.carry_vertical_ramp_range[0], self.carry_vertical_ramp_range[1] + 1,
+            (n,), device=self.device, dtype=self.vert_ramp_steps.dtype,
+        )
+        fast_ramp = torch.randint(
+            self.carry_vertical_fast_ramp_range[0], self.carry_vertical_fast_ramp_range[1] + 1,
+            (n,), device=self.device, dtype=self.vert_ramp_steps.dtype,
+        )
+        use_fast = torch.rand(n, device=self.device) < self.carry_vertical_fast_ramp_prob
+        self.vert_ramp_steps[env_ids] = torch.where(use_fast, fast_ramp, slow_ramp).clamp_min(1)
+
+        random_sched = self.eval_force_schedule is None or self.eval_force_schedule["mode"] == "random"
+        if not (self.carry_load_enabled and self.carry_async_vertical and random_sched):
+            return
+        eligible = (
+            self.carry_pose_active[env_ids]
+            if getattr(self, "carry_pose_enabled", False)
+            else torch.ones(n, dtype=torch.bool, device=self.device)
+        )
+        use_vert = eligible & (torch.rand(n, device=self.device) < self.carry_vertical_load_prob)
+        if not use_vert.any():
+            return
+        vids = env_ids[use_vert]
+        m = vids.numel()
+        v_lo, v_hi = self.carry_vertical_load_range
+        th = self.pelvis_drop_threshold
+        if v_lo < th < v_hi:
+            # Stratify 25% below squat threshold (stiff upright) and 75% above (compliant squat).
+            light = v_lo + (th - v_lo) * torch.rand(m, device=self.device)
+            heavy = th + (v_hi - th) * torch.rand(m, device=self.device)
+            total_fz = torch.where(torch.rand(m, device=self.device) < 0.25, light, heavy)
+        else:
+            total_fz = v_lo + (v_hi - v_lo) * torch.rand(m, device=self.device)
+        total_fz = total_fz * self.load_curriculum_scale
+        split = torch.empty(m, device=self.device).uniform_(0.40, 0.60)
+        li, ri = self.left_hand_force_idx, self.right_hand_force_idx
+        self.vert_target_force_w[vids, li, 2] = -total_fz * split
+        self.vert_target_force_w[vids, ri, 2] = -total_fz * (1.0 - split)
+
+    def _update_async_vertical(self):
+        """Advance the independent vertical box-load timeline and interpolate smoothly."""
+        if not (getattr(self, "carry_load_enabled", False) and getattr(self, "carry_async_vertical", False)):
+            return
+        self.vert_age += 1
+        done = self.vert_age >= (self.vert_ramp_steps + self.vert_hold_steps)
+        if done.any():
+            self._sample_vertical_segment(done.nonzero(as_tuple=False).squeeze(-1))
+        alpha = (self.vert_age.float() / self.vert_ramp_steps.float().clamp_min(1)).clamp(0.0, 1.0)
+        alpha = alpha.reshape(-1, 1, 1)
+        self.vert_current_force_w[:] = (
+            self.vert_start_force_w + alpha * (self.vert_target_force_w - self.vert_start_force_w)
+        )
+        li, ri = self.left_hand_force_idx, self.right_hand_force_idx
+        active_v = self.vert_current_force_w[:, [li, ri]].norm(dim=-1) > 0.1
+        self.force_enable[:] = self._horiz_force_enable
+        self.force_enable[:, li, 0] |= active_v[:, 0]
+        self.force_enable[:, ri, 0] |= active_v[:, 1]
 
     def _sample_constant_magnitude(self, safe):
         regime = torch.rand_like(safe)
@@ -632,9 +738,16 @@ class StandingImpedanceCommand(Command):
         self.force_keypoint_vel_w[env_ids] = 0.0
         self.force_keypoint_w_prev[env_ids] = 0.0
         self.force_enable[env_ids] = False
+        self._horiz_force_enable[env_ids] = False
         self.force_ramping_down[env_ids] = False
         self.force_ramp_timer[env_ids] = 0
+        self.vert_current_force_w[env_ids] = 0.0
+        self.vert_start_force_w[env_ids] = 0.0
+        self.vert_target_force_w[env_ids] = 0.0
+        self.vert_age[env_ids] = 0
         self._sample_force(env_ids)
+        if getattr(self, "carry_load_enabled", False) and getattr(self, "carry_async_vertical", False):
+            self._sample_vertical_segment(env_ids)
 
     def reset(self, env_ids: torch.Tensor):
         self._cum_error[env_ids] = 0.0
@@ -713,13 +826,30 @@ class StandingImpedanceCommand(Command):
             load = load + overlay
         if getattr(self, "carry_load_enabled", False) and not self._is_stable_replay():
             scale = self.force_scale.unsqueeze(1)
-            load = load + self.carry_vertical_force_w * scale + quat_apply(root_quat, self.carry_opposing_force_b * scale)
+            vert_w = (
+                self.vert_current_force_w
+                if getattr(self, "carry_async_vertical", False)
+                else self.carry_vertical_force_w * scale
+            )
+            load = load + vert_w + quat_apply(root_quat, self.carry_opposing_force_b * scale)
         if self.threshold_following and not self._is_stable_replay():
             # Limit the actual resultant, rather than hiding it with a torso
             # counter-force. Use the identical law in the virtual reference.
-            net_norm = load.sum(dim=1).norm(dim=-1, keepdim=True)
-            scale = (self.net_force_limit / net_norm.clamp_min(1e-6)).clamp_max(1.0)
-            load = load * scale.unsqueeze(-1)
+            if getattr(self, "anisotropic_admittance", False):
+                # Limit horizontal and vertical resultants independently so heavy vertical
+                # payloads never attenuate ongoing horizontal pulling forces.
+                net_xy = load[..., :2].sum(dim=1).norm(dim=-1, keepdim=True)
+                scale_xy = (self.net_force_limit / net_xy.clamp_min(1e-6)).clamp_max(1.0)
+                net_z = load[..., 2].sum(dim=1).abs().unsqueeze(-1)
+                scale_z = (self.net_vertical_force_limit / net_z.clamp_min(1e-6)).clamp_max(1.0)
+                load = torch.cat(
+                    (load[..., :2] * scale_xy.unsqueeze(-1), load[..., 2:3] * scale_z.unsqueeze(-1)),
+                    dim=-1,
+                )
+            else:
+                net_norm = load.sum(dim=1).norm(dim=-1, keepdim=True)
+                scale = (self.net_force_limit / net_norm.clamp_min(1e-6)).clamp_max(1.0)
+                load = load * scale.unsqueeze(-1)
         return load
 
     def _update_body_reference(self, physical_force_w):
@@ -744,11 +874,13 @@ class StandingImpedanceCommand(Command):
             self.root_vel_ref_w + acceleration * self.env.step_dt, self.body_vel_limit)
         self.root_pos_ref_w[:] = self.asset.data.root_pos_w + self.root_vel_ref_w * self.env.step_dt
         if getattr(self, "dual_spring_height", False):
-            # Series dual-spring static equilibrium:
-            # alpha_z = k_z / (k_z + k_leg), delta_z_pelvis = alpha_z * F_down * (1/k_z + 1/k_leg) = F_down / k_leg.
+            # Threshold-triggered vertical leg compliance:
+            # F_down <= pelvis_drop_threshold -> stay upright (0 drop);
+            # F_down > pelvis_drop_threshold -> pelvis drops linearly with excess / leg_stiffness,
+            # and rises automatically when load is relieved.
             downward = (-physical_force_w.sum(dim=1)[:, 2:3]).clamp_min(0.0)
-            delta_total = downward * (1.0 / self.arm_z_stiffness + 1.0 / self.leg_stiffness)
-            pelvis_drop = (self.dual_spring_alpha_z * delta_total).clamp(0.0, self.pelvis_max_drop)
+            excess_down = (downward - self.pelvis_drop_threshold).clamp_min(0.0)
+            pelvis_drop = (excess_down / self.leg_stiffness).clamp(0.0, self.pelvis_max_drop)
             target_h = self.base_root_height_ref - pelvis_drop
             self.root_height_ref.lerp_(target_h, self.pelvis_height_alpha)
         self._update_heading_arbitration()
@@ -934,7 +1066,9 @@ class StandingImpedanceCommand(Command):
         ramp_in = self.load_age.float() / ramp
         ramp_out = (self.load_hold_steps + 2 * self.load_ramp_steps - self.load_age).float() / ramp
         self.force_scale[:] = torch.minimum(ramp_in, ramp_out).clamp(0, 1).unsqueeze(-1)
-        self.force_kp = self.force_kp_nominal * self.force_enable * self.force_scale.unsqueeze(1)
+        spring_mask = self._horiz_force_enable if getattr(self, "carry_async_vertical", False) else self.force_enable
+        self.force_kp = self.force_kp_nominal * spring_mask * self.force_scale.unsqueeze(1)
+        self._update_async_vertical()
 
     def before_update(self):
         new_ids = None
@@ -1143,11 +1277,16 @@ class StandingImpedanceCommand(Command):
                 (norm > self._reward_value("safe", self.safe_force_limit)[:, 0]).float().sum(),
                 norm.sum(), excess.sum(), at_bound.sum(), torch.ones_like(norm).sum()])
         if getattr(self, "carry_pose_enabled", False) or getattr(self, "dual_spring_height", False) or getattr(self, "carry_load_enabled", False):
-            drop = (self.base_root_height_ref[:, 0] - self._reward_value("root_height", self.root_height_ref)[:, 0]).clamp_min(0.0)
+            target_h = self._reward_value("root_height", self.root_height_ref)[:, 0]
+            actual_h = self.asset.data.root_pos_w[:, 2]
+            drop = (self.base_root_height_ref[:, 0] - target_h).clamp_min(0.0)
+            actual_drop = self.base_root_height_ref[:, 0] - actual_h
+            drop_err = (actual_h - target_h).abs()
             vload = (-self.force_applied_w.sum(dim=1)[:, 2]).clamp_min(0.0)
             opp = self.carry_opposing_force_b.abs().sum(dim=(1, 2)) * 0.5 * self.force_scale[:, 0]
             self.carry_metric_sums += torch.stack([
-                drop.sum(), vload.sum(), opp.sum(), self.carry_pose_active.float().sum()
+                drop.sum(), actual_drop.sum(), drop_err.sum(),
+                vload.sum(), opp.sum(), self.carry_pose_active.float().sum(),
             ])
 
     def tracking_diagnostics(self):
@@ -1195,9 +1334,11 @@ class StandingImpedanceCommand(Command):
             cvals = (cs / count).detach().cpu().tolist()
             result.update({
                 "settle/carry_pelvis_drop_m": cvals[0],
-                "settle/carry_vertical_load_N": cvals[1],
-                "settle/carry_opposing_load_N": cvals[2],
-                "settle/carry_pose_fraction": cvals[3],
+                "settle/carry_actual_pelvis_drop_m": cvals[1],
+                "settle/carry_pelvis_drop_error_m": cvals[2],
+                "settle/carry_vertical_load_N": cvals[3],
+                "settle/carry_opposing_load_N": cvals[4],
+                "settle/carry_pose_fraction": cvals[5],
             })
             cs.zero_()
         return result
@@ -1360,7 +1501,7 @@ class StandingImpedanceCommand(Command):
     def stand_height(self):
         target_h = self._reward_value("root_height", self.root_height_ref)
         error = (self.asset.data.root_pos_w[:, 2:3] - target_h).abs()
-        return _exp_error(error, 0.08)
+        return _exp_error(error, self.stand_height_sigma)
 
     def stand_upright(self):
         error = self.asset.data.projected_gravity_b[:, :2].norm(dim=-1, keepdim=True)
